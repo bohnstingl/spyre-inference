@@ -355,3 +355,88 @@ def test_shared_slot_call_covers_only_the_decode_prefix(shared_slot_config):
     onehot = md.slot_onehot_cpu.flatten(1)
     assert onehot.shape == (32, 32)
     assert torch.equal(onehot[:, 2:], onehot[:, :1].expand(-1, 30))
+
+
+@pytest.fixture()
+def switching_config(shared_slot_config, monkeypatch):
+    monkeypatch.setenv("SPYRE_ATTN_SLOT_SWITCHING", "1")
+    return shared_slot_config
+
+
+def test_one_sequence_per_block_slot_has_no_piece_table(shared_slot_config):
+    md = _build([235 * BLOCK] + [5 * BLOCK] * 4)
+    assert md.cell_pieces_cpu is None
+    assert md.rep_row_ids_cpu.shape == (32,)
+    assert md.slot_onehot_cpu.shape == (32, 32, 1, 1, 1)
+
+
+@pytest.mark.parametrize("switching", ["0", "1"])
+def test_switching_absorbs_the_near_32_split(shared_slot_config, monkeypatch, switching):
+    """30 + 31 x 1 blocks: with one sequence per block slot one call needs 30 chunks, so the
+    long sequence runs alone; with switching, all 32 run in one call of 2 chunks."""
+    monkeypatch.setenv("SPYRE_ATTN_SLOT_SWITCHING", switching)
+    md = _build([30 * BLOCK] + [BLOCK] * 31)
+    if switching == "0":
+        assert _members(md) == [[0], list(range(1, 32))]
+        return
+    assert md.decode_groups is None
+    assert md.padded_batch_blocks == 2 * 32
+    assert md.cell_pieces_cpu.shape == (2, 32)
+    assert md.slot_onehot_cpu.shape == (64, 32, 1, 1, 1)
+
+
+def test_switching_still_splits_a_batch_past_one_call(switching_config):
+    md = _build([256 * BLOCK] * 32)
+    assert md.padded_num_seqs is None
+    assert _members(md) == [list(range(i, i + 4)) for i in range(0, 32, 4)]
+    for g in md.decode_groups:
+        assert g.padded_batch_blocks == 32 * 32
+        assert g.cell_pieces_cpu.shape == (32, 32) and g.slot_onehot_cpu.shape[0] == 64
+
+
+def test_switching_cells_carry_each_sequences_own_pages(switching_config):
+    """Every real page of a sequence is read exactly once, under its own mask tile, into a state
+    whose query row and one-hot row are that sequence's. No two block slots of a chunk update
+    one state, except the idle state, which is in no row; every other cell is masked."""
+    blocks = [235, 5, 5, 5, 5]
+    n = len(blocks)
+    block_table = (torch.randperm(n * 256, dtype=torch.int32) + 1).reshape(n, 256)
+    md = _build([b * BLOCK - 3 for b in blocks], block_table=block_table)
+    assert md.decode_groups is None
+    chunks = md.padded_batch_blocks // 32
+    assert chunks == 8
+    pages = md.chunk_page_ids_cpu.reshape(chunks, 32)
+    mask = md.mask_by_chunk_cpu[:, 0, 0, 0].reshape(chunks, 32, BLOCK)
+    onehot = md.slot_onehot_cpu.flatten(1)
+    cell_pieces = md.cell_pieces_cpu
+    idle = onehot.shape[0] - 1
+    assert onehot[idle].sum() == 0
+    read: dict[int, list[int]] = {m: [] for m in range(n)}
+    for c in range(chunks):
+        named = [p for p in cell_pieces[c].tolist() if p != idle]
+        assert len(named) == len(set(named))
+        for k in range(32):
+            piece = int(cell_pieces[c, k])
+            owners = onehot[piece, :n].nonzero().flatten().tolist()
+            assert len(owners) == (0 if piece == idle else 1)
+            if owners:
+                assert md.rep_row_ids_cpu[piece] == owners[0]
+            if not owners or mask[c, k].isneginf().all():
+                assert mask[c, k].isneginf().all()
+                continue
+            m = owners[0]
+            page = int(pages[c, k])
+            read[m].append(page)
+            idx = block_table[m, : blocks[m]].tolist().index(page)
+            assert torch.equal(mask[c, k], md.attention_mask_stacks[m][idx, 0])
+    for m, b in enumerate(blocks):
+        assert sorted(read[m]) == sorted(block_table[m, :b].tolist())
+    assert torch.equal(onehot[:, n:], onehot[:, :1].expand(-1, 32 - n))
+
+
+def test_a_one_chunk_piece_table_is_chunk_major(switching_config):
+    """A one-chunk call runs the switching kernel too; its [1, 32] piece table must have the
+    strides of a chunk-major table, which the reserved upload needs."""
+    md = _build([3 * BLOCK, 2 * BLOCK])
+    assert md.cell_pieces_cpu.shape == (1, 32)
+    assert md.cell_pieces_cpu.stride() == (32, 1)

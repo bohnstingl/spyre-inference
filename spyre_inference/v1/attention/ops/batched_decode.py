@@ -29,7 +29,9 @@ Only the temporary softmax state grows; the permanent KV cache is unchanged.
 In shared-slot mode the chunk's block slots, 64 (two pages per core) or 32 for a KV row too
 wide for that, are not tied to a sequence: the host assigns each one to a sequence per step,
 and a ``[slots, rows]`` one-hot then merges each sequence's block slots into its output row,
-so no shape depends on the batch size.
+so no shape depends on the batch size. With block slots that switch sequences, the softmax
+states are the call's pre-allocated ones: each cell names the state its block slot updates,
+so a slot can move on to other sequences.
 """
 
 import torch
@@ -139,6 +141,7 @@ def batched_decode_kernel(
     sinks=None,
     entry_local,
     slot_onehot=None,
+    cell_pieces=None,
 ):
     """Read head-major pages and compute one decode output per sequence/query head.
 
@@ -158,9 +161,13 @@ def batched_decode_kernel(
     defer. A dynamic chunk count must keep it, since branching on the count would be a
     guard.
 
-    Shared-slot mode: ``slot_onehot`` [E, R, 1, 1, 1] (see ``_merge_shared_slots``), with
-    num_seqs=1, blocks_per_chunk=E and entry_local, since only the merge assigns the slots
-    to sequences. The output is [R, num_heads, head_size].
+    Shared-slot mode: ``slot_onehot`` [S, R, 1, 1, 1] merges S softmax states into R output
+    rows (see ``_merge_shared_slots``), with num_seqs=1, blocks_per_chunk=E and entry_local,
+    since only the merge assigns the states to sequences. The output is
+    [R, num_heads, head_size]. Without ``cell_pieces`` the states are the E block slots' own.
+    With ``cell_pieces`` [C, E] int32 they are S pre-allocated ones: the cell at chunk c and
+    block slot k updates state ``cell_pieces[c, k]``, no two block slots of a chunk the same
+    one, and rep_row_ids [S] holds each state's query row.
     """
     from torch_spyre._inductor.wsr import for_each_tile
 
@@ -168,8 +175,10 @@ def batched_decode_kernel(
     assert not shared or (num_seqs == 1 and entry_local)
     num_heads = num_kv_heads * num_queries_per_kv
     entries = num_seqs * blocks_per_chunk
+    assert cell_pieces is None or shared
+    query_rows = entries if cell_pieces is None or slot_onehot is None else slot_onehot.shape[0]
     q = query.index_select(0, rep_row_ids).reshape(
-        entries, num_kv_heads, num_queries_per_kv, head_size
+        query_rows, num_kv_heads, num_queries_per_kv, head_size
     )
 
     def reduce_chunk(probs, v_page):
@@ -185,8 +194,8 @@ def batched_decode_kernel(
         )
         return chunk_sum, chunk_out
 
-    def chunk_body(carry, tiles):
-        page_ids, mask_rows, k_pages, v_pages, q = tiles
+    def chunk_scores(page_ids, mask_rows, k_pages, v_pages, q):
+        """The chunk's masked scores [J, B, KV, Qg, block] and its V pages."""
         # Consume the chunk axis -> [E, 1] pages the gather splits on.
         page_ids = page_ids[0]
         mask_rows = mask_rows.reshape(blocks_per_chunk, num_seqs, *mask_rows.shape[3:])
@@ -208,23 +217,49 @@ def batched_decode_kernel(
         sc = scores.reshape(
             blocks_per_chunk, num_seqs, num_kv_heads, num_queries_per_kv, block_size
         )
-        sc = sc + mask_rows
+        return sc + mask_rows, v_page
+
+    def update(carry, sc, v_page):
+        return _entry_local_update(
+            carry,
+            sc,
+            v_page,
+            entries,
+            blocks_per_chunk,
+            num_seqs,
+            num_kv_heads,
+            num_queries_per_kv,
+            block_size,
+            head_size,
+        )
+
+    def piece_body(carry, tiles):
+        """Gather the state each cell names, update it as a block slot's own, scatter it back."""
+        page_ids, mask_rows, k_pages, v_pages, q, piece = tiles
+        piece = piece[0]
+        buf_max, buf_sum, buf_out = carry
+        sc, v_page = chunk_scores(page_ids, mask_rows, k_pages, v_pages, q.index_select(0, piece))
+        new_max, new_sum, new_out = update(
+            (
+                buf_max.index_select(0, piece)[..., :1].reshape(state_shape),
+                buf_sum.index_select(0, piece)[..., :1].reshape(state_shape),
+                buf_out.index_select(0, piece).reshape(out_shape),
+            ),
+            sc,
+            v_page,
+        )
+        head = (entries, num_kv_heads, num_queries_per_kv)
+        return (
+            buf_max.index_copy(0, piece, new_max.reshape(*head, 1).expand(*head, stick)),
+            buf_sum.index_copy(0, piece, new_sum.reshape(*head, 1).expand(*head, stick)),
+            buf_out.index_copy(0, piece, new_out.reshape(*head, head_size)),
+        ), None
+
+    def chunk_body(carry, tiles):
+        page_ids, mask_rows, k_pages, v_pages, q = tiles
+        sc, v_page = chunk_scores(page_ids, mask_rows, k_pages, v_pages, q)
         if entry_local:
-            return (
-                _entry_local_update(
-                    carry,
-                    sc,
-                    v_page,
-                    entries,
-                    blocks_per_chunk,
-                    num_seqs,
-                    num_kv_heads,
-                    num_queries_per_kv,
-                    block_size,
-                    head_size,
-                ),
-                None,
-            )
+            return update(carry, sc, v_page), None
         chunk_max = torch.amax(torch.amax(sc, dim=-1, keepdim=True), dim=0, keepdim=True)
 
         # The running max drives exp(), not the chunk's own: a chunk wholly past a
@@ -249,18 +284,46 @@ def batched_decode_kernel(
     state_shape = (*slots, 1)
     out_shape = (*slots, head_size)
     state_kwargs = {"dtype": q.dtype, "device": q.device}
-    carry, _ = for_each_tile(
-        chunk_body,
-        (chunk_page_ids, mask_by_chunk, k_pages, v_pages, q),
-        dims=(0, 0, None, None, None),
-        tile_size=1,
-        init=(
-            torch.full(state_shape, float("-inf"), **state_kwargs),
+
+    def init_state(max_value):
+        return (
+            torch.full(state_shape, max_value, **state_kwargs),
             torch.zeros(state_shape, **state_kwargs),
             torch.zeros(out_shape, **state_kwargs),
-        ),
-    )
-    tile_max, tile_sum, tile_output = carry
+        )
+
+    if cell_pieces is None:
+        carry, _ = for_each_tile(
+            chunk_body,
+            (chunk_page_ids, mask_by_chunk, k_pages, v_pages, q),
+            dims=(0, 0, None, None, None),
+            tile_size=1,
+            init=init_state(float("-inf")),
+        )
+        tile_max, tile_sum, tile_output = carry
+    else:
+        pieces = query_rows
+        # Max and sum one stick wide: torch-spyre's backend cannot schedule the copy a scatter
+        # into a carry with a one-element innermost axis makes.
+        stick = 128 // q.element_size()
+        # A finite initial maximum: a state no cell names reaches the merge as is, where its
+        # zero one-hot entries multiply it.
+        neg = torch.finfo(q.dtype).min
+        head = (pieces, num_kv_heads, num_queries_per_kv)
+        (buf_max, buf_sum, buf_out), _ = for_each_tile(
+            piece_body,
+            (chunk_page_ids, mask_by_chunk, k_pages, v_pages, q, cell_pieces),
+            dims=(0, 0, None, None, None, 0),
+            tile_size=1,
+            init=(
+                torch.full((*head, stick), neg, **state_kwargs),
+                torch.zeros((*head, stick), **state_kwargs),
+                torch.zeros((*head, head_size), **state_kwargs),
+            ),
+        )
+        tile_max = buf_max[..., :1].reshape(pieces, 1, num_kv_heads, num_queries_per_kv, 1)
+        tile_sum = buf_sum[..., :1].reshape(pieces, 1, num_kv_heads, num_queries_per_kv, 1)
+        tile_output = buf_out.reshape(pieces, 1, num_kv_heads, num_queries_per_kv, head_size)
     out_rows = num_seqs
     if slot_onehot is not None:
         out_rows = slot_onehot.shape[1]

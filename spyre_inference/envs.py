@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     SPYRE_ATTN_MAX_CORES: int = 0
     SPYRE_JAGGED_DECODE: bool = True
     SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS: int = 32
+    SPYRE_ATTN_SLOT_SWITCHING: bool = False
     SPYRE_BLOCKED_TRANSPOSE: bool = True
     SPYRE_KERNEL_CACHE: bool = False
     SPYRE_LOGITS_CPU_GATHER: bool = False
@@ -100,6 +101,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS": lambda: int(
         os.getenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "32")
     ),
+    # When "1", a block slot of the dynamic shared-slot kernel moves on to other sequences
+    # once one is done, so a call runs the fewest chunks that hold its pages: fewer chunks
+    # and grouped calls when a batch nearly fills the block slots, at a cost in every chunk.
+    # "0" (default) keeps one sequence per block slot.
+    "SPYRE_ATTN_SLOT_SWITCHING": lambda: bool(int(os.getenv("SPYRE_ATTN_SLOT_SWITCHING", "0"))),
     # When "1" (default), build each linear layer's transposed weight on the host in
     # blocks of source rows. A plain `w.t().contiguous()` copies on one thread; the
     # blocked copy runs on torch's CPU threads and cuts model load time. Bit-identical.

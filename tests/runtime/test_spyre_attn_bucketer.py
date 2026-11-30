@@ -14,6 +14,7 @@
 
 """Unit tests for SpyreAttnBucketer. No hardware required."""
 
+import random
 from dataclasses import FrozenInstanceError
 from unittest.mock import MagicMock
 
@@ -22,11 +23,14 @@ from spyre_testing_plugin.attn_helpers import use_per_bucket_decode
 
 from spyre_inference import envs
 from spyre_inference.v1.attention.spyre_attn_bucketer import (
+    SharedSlotPlan,
     SpyreAttnBucketer,
     _parse_buckets,
     batched_decode_chunking,
+    pack_block_slots,
     share_block_slots,
     shared_block_slots,
+    shared_slot_pieces,
 )
 
 BLOCK_SIZE = 64
@@ -563,8 +567,8 @@ class TestSharedSlotDecode:
         ] == [(8, 128, 32, 32, True, True)]
         assert b.batched_decode_variants() == []
         # One chunk runs on the same kernel.
-        assert b.shared_slot_plan([3, 3]) == (1, b.shared_slot_chunk_range, [3, 3])
-        assert b.shared_slot_plan([33]) == (2, b.shared_slot_chunk_range, [17])
+        assert b.shared_slot_plan([3, 3]) == SharedSlotPlan(1, b.shared_slot_chunk_range, [3, 3])
+        assert b.shared_slot_plan([33]) == SharedSlotPlan(2, b.shared_slot_chunk_range, [17])
         assert b.page_range == {"min": 1, "max": 128, "granularity": 1}
 
     def test_buckets_above_the_sequence_limit_keep_their_kernels(self):
@@ -787,3 +791,147 @@ class TestSharedSlotChunkCap:
         )
         assert b.shared_slot_seqs == 64
         assert set(b._chunk_ranges) == {128}
+
+
+# Pages per sequence, the fewest chunks of 32 block slots that hold them, and one sequence
+# per block slot's.
+_SWITCHING_EXAMPLES = [
+    pytest.param([30] + [1] * 31, 2, 30, id="30+31x1"),
+    pytest.param([256] + [8] * 31, 16, 256, id="256+31x8"),
+    pytest.param([200] * 4 + [4] * 28, 29, 200, id="4x200+28x4"),
+    pytest.param([250] + [20] * 15, 18, 20, id="250+15x20"),
+    pytest.param([235, 5, 5, 5, 5], 8, 9, id="235+4x5"),
+    pytest.param([64] * 8, 16, 16, id="8x64"),
+]
+
+
+def _check_pieces(blocks, chunks, pieces, slots=32):
+    """Every page read exactly once, by at most ``slots`` block slots of at most ``chunks``
+    pages each, in at most len(blocks) + slots - 1 pieces."""
+    assert len(pieces) <= slots
+    assert sum(len(col) for col in pieces) <= len(blocks) + slots - 1
+    read = [0] * len(blocks)
+    for col in pieces:
+        assert col and sum(pages for _, pages in col) <= chunks
+        for seq, pages in col:
+            assert pages >= 1
+            read[seq] += pages
+    assert read == blocks
+
+
+@pytest.mark.parametrize(("blocks", "chunks", "one_sequence_per_slot"), _SWITCHING_EXAMPLES)
+def test_switching_block_slots_pack_a_call_into_its_fewest_chunks(
+    blocks, chunks, one_sequence_per_slot
+):
+    assert share_block_slots(blocks, 32)[0] == one_sequence_per_slot
+    assert -(-sum(blocks) // 32) == chunks
+    _check_pieces(blocks, chunks, pack_block_slots(blocks, chunks, 32))
+
+
+@pytest.mark.parametrize("slots", [32, 64])
+def test_packed_pieces_cover_every_page_once_in_any_batch(slots):
+    rng = random.Random(0)
+    for _ in range(2000):
+        blocks = [rng.randint(1, 256) for _ in range(rng.randint(1, slots))]
+        chunks = -(-sum(blocks) // slots) + rng.randint(0, 2)
+        _check_pieces(blocks, chunks, pack_block_slots(blocks, chunks, slots), slots)
+
+
+@pytest.mark.parametrize("slots", [32, 64])
+def test_a_call_pre_allocates_a_state_per_piece_and_one_for_idle_block_slots(slots):
+    """One page, then slots - 1 sequences of two, packed two deep: every boundary between
+    block slots splits a sequence, the most pieces that many sequences can make."""
+    blocks = [1] + [2] * (slots - 1)
+    pieces = pack_block_slots(blocks, 2, slots)
+    assert sum(len(col) for col in pieces) == len(blocks) + slots - 1
+    assert shared_slot_pieces(slots, slots) == len(blocks) + slots - 1 + 1
+
+
+class TestSlotSwitching:
+    """SPYRE_ATTN_SLOT_SWITCHING=1: a block slot of the dynamic shared-slot kernel may serve
+    several sequences, so a call runs the fewest chunks that hold its pages."""
+
+    @pytest.fixture(autouse=True)
+    def _declarable(self, monkeypatch):
+        from torch_spyre._inductor import config as ts_config
+
+        monkeypatch.setenv("SPYRE_ATTN_SLOT_SWITCHING", "1")
+        with ts_config.patch(min_reserved_dim_size=8, max_buckets=32):
+            yield
+
+    def _bucketer(self, kv_row=WIDE_KV_ROW, max_num_seqs=32):
+        # 512 pages; one call runs at most 32 chunks (SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS).
+        b = SpyreAttnBucketer(
+            make_config(max_model_len=32768, max_num_seqs=max_num_seqs),
+            declare_pages=True,
+            kv_row=kv_row,
+        )
+        assert b.slot_switching
+        assert b.shared_slot_pieces == b.shared_slot_seqs + b.shared_slots
+        assert b.shared_slot_chunk_range == {"min": 1, "max": 32, "granularity": 1}
+        return b
+
+    def test_a_near_full_batch_runs_in_one_call(self):
+        """30 + 31 x 1 pages on 32 block slots: one sequence per block slot needs 30 chunks,
+        switching 2."""
+        blocks = [30] + [1] * 31
+        plan = self._bucketer().shared_slot_plan(blocks)
+        assert plan is not None
+        assert (plan.num_chunks, plan.slots) == (2, [])
+        _check_pieces(blocks, 2, plan.pieces)
+
+    def test_a_near_full_batch_of_64_slots_runs_in_one_call(self):
+        """60 + 63 x 1 pages on 64 block slots: one sequence per block slot needs 60 chunks,
+        past one call; switching needs 2."""
+        b = self._bucketer(kv_row=NARROW_KV_ROW, max_num_seqs=64)
+        assert (b.shared_slots, b.shared_slot_seqs) == (64, 64)
+        blocks = [60] + [1] * 63
+        plan = b.shared_slot_plan(blocks)
+        assert plan is not None and plan.num_chunks == 2
+        _check_pieces(blocks, 2, plan.pieces, 64)
+
+    def test_switching_fits_a_batch_one_sequence_per_slot_splits(self):
+        """256 + 31 x 8 pages need 256 chunks with one sequence per block slot, past one call."""
+        b = self._bucketer()
+        plan = b.shared_slot_plan([256] + [8] * 31)
+        assert plan is not None and plan.num_chunks == 16
+        assert b.shared_slot_call_groups([256] + [8] * 31) == [list(range(32))]
+
+    def test_a_batch_past_one_call_still_splits(self):
+        b = self._bucketer()
+        assert b.shared_slot_plan([256] * 32) is None
+        assert b.splits_shared_slot_calls
+        groups = b.shared_slot_call_groups([256] * 32)
+        assert len(groups) == 8
+        for group in groups:
+            plan = b.shared_slot_plan([256] * len(group))
+            assert plan is not None and plan.num_chunks <= 32 and plan.pieces is not None
+
+    def test_a_call_within_one_chunk_switches_too(self):
+        b = self._bucketer()
+        plan = b.shared_slot_plan([3, 3])
+        assert (plan.num_chunks, plan.chunk_range) == (1, b.shared_slot_chunk_range)
+        _check_pieces([3, 3], 1, plan.pieces)
+
+    def test_the_recorded_variants_are_unchanged(self, monkeypatch):
+        switching = [
+            (v.num_seqs, v.num_blocks, v.num_chunks, v.dynamic_chunks)
+            for v in self._bucketer().shared_slot_variants()
+        ]
+        monkeypatch.setenv("SPYRE_ATTN_SLOT_SWITCHING", "0")
+        envs.clear_env_cache()
+        one = SpyreAttnBucketer(
+            make_config(max_model_len=32768, max_num_seqs=32),
+            declare_pages=True,
+            kv_row=WIDE_KV_ROW,
+        )
+        assert not one.slot_switching and one.shared_slot_pieces is None
+        assert switching == [
+            (v.num_seqs, v.num_blocks, v.num_chunks, v.dynamic_chunks)
+            for v in one.shared_slot_variants()
+        ]
+
+
+def test_slot_switching_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("SPYRE_ATTN_SLOT_SWITCHING", raising=False)
+    assert not SpyreAttnBucketer(make_config()).slot_switching

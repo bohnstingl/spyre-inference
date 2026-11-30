@@ -44,7 +44,9 @@ Vocabulary:
   per-bucket kernels give every sequence ``blocks_per_chunk`` of them. The *shared-slot*
   kernels instead share ``shared_slots`` of them (64, or 32 for a layer group whose KV row is
   too wide for two pages per core) among up to ``shared_slot_seqs`` sequences, each step and
-  by length, so they do not depend on the batch size. The per-sequence prefill kernel's
+  by length, so they do not depend on the batch size. With ``SPYRE_ATTN_SLOT_SWITCHING=1``
+  a block slot may move on to other sequences within the call: its cells name which of the
+  call's pre-allocated softmax states they update. The per-sequence prefill kernel's
   counterpart is its *page group*, ``page_group`` pages of one sequence per loop step.
   Neither is related to vLLM's chunked prefill, which splits a prompt's tokens across
   scheduler steps.
@@ -55,7 +57,7 @@ Vocabulary:
 from __future__ import annotations
 
 import bisect
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple, TypedDict
 
@@ -146,6 +148,39 @@ def share_block_slots(blocks: list[int], slots: int) -> tuple[int, list[int]]:
     return lo, [-(-b // lo) for b in blocks]
 
 
+# Per block slot, the (sequence index, pages) pieces it reads, in order.
+SlotPieces = tuple[tuple[tuple[int, int], ...], ...]
+
+
+def pack_block_slots(blocks: Sequence[int], chunks: int, slots: int) -> SlotPieces:
+    """Every page of ``blocks`` in ``slots`` block slots of ``chunks`` cells each: block slot
+    after block slot, each takes the next pages and moves on to the next sequence when one
+    runs out. A sequence continues on the next block slot.
+
+    Each piece is a sequence's run of pages in one block slot, so there are at most
+    ``len(blocks) + slots - 1`` of them.
+    """
+    assert sum(blocks) <= slots * chunks, (blocks, chunks)
+    cols: list[list[tuple[int, int]]] = [[]]
+    free = chunks
+    for i, left in enumerate(blocks):
+        while left:
+            if free == 0:
+                cols.append([])
+                free = chunks
+            take = min(free, left)
+            cols[-1].append((i, take))
+            free -= take
+            left -= take
+    return tuple(tuple(col) for col in cols)
+
+
+def shared_slot_pieces(num_seqs: int, slots: int) -> int:
+    """The softmax states a switching shared-slot call pre-allocates for up to ``num_seqs``
+    sequences: one per piece ``pack_block_slots`` can make, plus one for idle block slots."""
+    return num_seqs + slots
+
+
 @dataclass(frozen=True)
 class SpyreAttnBucket:
     """One recordable per-sequence attention kernel variant.
@@ -197,11 +232,16 @@ class BatchedDecodePlan(NamedTuple):
 
 class SharedSlotPlan(NamedTuple):
     """How ``build()`` splits one shared-slot call into chunks: its chunk count, the chunk
-    range of the dynamic kernel that runs it, and each sequence's block slots."""
+    range of the dynamic kernel that runs it, and each sequence's block slots.
+
+    With block slots that switch sequences, ``pieces`` holds the layout instead, block slot by
+    block slot (see ``pack_block_slots``), and ``slots`` is empty.
+    """
 
     num_chunks: int
     chunk_range: DynamicRange
     slots: list[int]
+    pieces: SlotPieces | None = None
 
 
 def _parse_buckets(raw: str | None) -> list[int] | None:
@@ -459,6 +499,7 @@ class SpyreAttnBucketer:
         # group's chunks.
         self._shared_slots: int | None = None
         self._shared_slot_seqs = 0
+        self._slot_switching = envs.SPYRE_ATTN_SLOT_SWITCHING
         self._shared_slot_chunk_range: DynamicRange | None = None
         if self._page_range is not None:
             assert kv_row is not None
@@ -482,11 +523,12 @@ class SpyreAttnBucketer:
         if self._shared_slot_chunk_range is not None:
             logger.info(
                 "SpyreAttnBucketer: batched decode of up to %d sequences shares the %d block "
-                "slots of %d to %d chunks per call.",
+                "slots of %d to %d chunks per call%s.",
                 self._shared_slot_seqs,
                 self._shared_slots,
                 self._shared_slot_chunk_range["min"],
                 self._shared_slot_chunk_range["max"],
+                ", block slots switching sequences" if self._slot_switching else "",
             )
 
         # The batch sizes the shared-slot kernel does not take, above shared_slot_seqs or all
@@ -598,6 +640,19 @@ class SpyreAttnBucketer:
         return self._shared_slot_chunk_range
 
     @property
+    def slot_switching(self) -> bool:
+        """Whether a block slot of the dynamic shared-slot kernel may serve several sequences."""
+        return self._slot_switching
+
+    @property
+    def shared_slot_pieces(self) -> int | None:
+        """The softmax states a switching shared-slot call pre-allocates, None without
+        switching."""
+        if not self._slot_switching or self.shared_slot_seqs is None:
+            return None
+        return shared_slot_pieces(self._shared_slot_seqs, self.shared_slots)
+
+    @property
     def splits_shared_slot_calls(self) -> bool:
         """Whether some batch of up to ``shared_slot_seqs`` sequences needs several calls."""
         if self._shared_slot_chunk_range is None:
@@ -611,14 +666,23 @@ class SpyreAttnBucketer:
         sequences, or when it needs more chunks than the range ends at, which only
         ``SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS`` makes possible (see ``shared_slot_call_groups``).
 
-        Every call takes the dynamic kernel, at no fewer chunks than its range minimum.
+        Every call takes the dynamic kernel, at no fewer chunks than its range minimum. With
+        block slots that switch sequences it runs the fewest chunks that hold every page, laid
+        out by ``pack_block_slots``.
         """
         chunk_range = self._shared_slot_chunk_range
         if chunk_range is None or len(blocks) > self._shared_slot_seqs:
             return None
         # A sequence with no blocks still takes a block slot, fully masked, so its row is
         # finite.
-        num_chunks, slots = share_block_slots([max(1, b) for b in blocks], self.shared_slots)
+        blocks = [max(1, b) for b in blocks]
+        if self._slot_switching:
+            num_chunks = max(-(-sum(blocks) // self.shared_slots), chunk_range["min"])
+            if num_chunks > chunk_range["max"]:
+                return None
+            pieces = pack_block_slots(blocks, num_chunks, self.shared_slots)
+            return SharedSlotPlan(num_chunks, chunk_range, [], pieces)
+        num_chunks, slots = share_block_slots(blocks, self.shared_slots)
         if num_chunks > chunk_range["max"]:
             return None
         return SharedSlotPlan(max(num_chunks, chunk_range["min"]), chunk_range, slots)

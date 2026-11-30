@@ -480,6 +480,15 @@ chunk up to what `S` sequences at `max_model_len` need, so one call serves every
 no less than one `max_model_len` sequence needs; a batch past it splits into grouped calls,
 longest sequences first, each joining the first call it fits.
 
+`SPYRE_ATTN_SLOT_SWITCHING=1` lets a block slot of the dynamic variant serve several sequences
+in one call. The host packs the call's pages into the fewest chunks, block slot after block slot,
+so a block slot moves on to the next sequence when one runs out; each run of one sequence in one
+block slot is a *piece*. The kernel takes the call's softmax states as a carried buffer of
+`slots + S` pre-allocated states, one per piece plus one for idle block slots, and a
+`[chunks, slots]` table naming the state each cell updates: per chunk it gathers those states,
+updates them as a block slot's own and scatters them back. No two block slots of a chunk update
+one state. A `[slots + S, S]` one-hot then merges the states into rows.
+
 A single step can carry a mix of prefill and decode sequences; each sequence is padded to its
 own query bucket (decodes use the length-1 bucket) before dispatch.
 Only `--enforce-eager` skips the recording; each attention variant then compiles on first

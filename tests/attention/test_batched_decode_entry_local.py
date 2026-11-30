@@ -341,17 +341,34 @@ def test_temp_split_layout_fields():
 
 
 def _shared_slot_case(
-    blocks, rows, kv, num_chunks=None, first_block_offset=0.0, slots=32, dtype=torch.float32
+    blocks,
+    rows,
+    kv,
+    num_chunks=None,
+    first_block_offset=0.0,
+    slots=32,
+    dtype=torch.float32,
+    switching=False,
 ):
-    """Distinct pages per sequence and a part-filled last block, laid out by the builder.
+    """Distinct pages per sequence and a part-filled last block, laid out by the builder, with
+    block slots that switch sequences if ``switching``.
 
     ``first_block_offset`` is added to sequence 0's block-0 scores through its mask.
     Returns the shared-slot kernel's inputs and each sequence's own pages and mask tiles.
     """
     from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
-    from spyre_inference.v1.attention.spyre_attn_bucketer import SharedSlotPlan, share_block_slots
+    from spyre_inference.v1.attention.spyre_attn_bucketer import (
+        SharedSlotPlan,
+        pack_block_slots,
+        share_block_slots,
+    )
 
     chunks, seq_slots = share_block_slots(blocks, slots)
+    pieces = None
+    if switching:
+        chunks = num_chunks or -(-sum(blocks) // slots)
+        pieces = pack_block_slots(blocks, chunks, slots)
+        seq_slots = []
     block_table = torch.zeros(len(blocks), max(blocks), dtype=torch.int32)
     stacks = []
     first = 1
@@ -371,7 +388,7 @@ def _shared_slot_case(
     fields = SpyreAttentionMetadataBuilder._shared_slot_tensors(
         owner,
         list(range(len(blocks))),
-        SharedSlotPlan(num_chunks or chunks, None, seq_slots),
+        SharedSlotPlan(num_chunks or chunks, None, seq_slots, pieces),
         blocks,
         block_table,
         torch.arange(len(blocks) + 1),
@@ -386,8 +403,8 @@ def _slot_pages(num_pages, kv):
     return torch.randn(num_pages, kv, BLOCK, HEAD), torch.randn(num_pages, kv, BLOCK, HEAD)
 
 
-def _run_shared_slots(query, k_pages, v_pages, fields, kv, q, **kwargs):
-    (_, slots, _, rep, page_ids, mask), onehot = fields
+def _run_shared_slots(query, k_pages, v_pages, tensors, kv, q, **kwargs):
+    _, slots, _, rep, page_ids, mask = tensors.fields
     page_ids, mask = split_by_chunk(page_ids, mask, slots)
     return bdhm.batched_decode_kernel(
         query=query,
@@ -404,7 +421,9 @@ def _run_shared_slots(query, k_pages, v_pages, fields, kv, q, **kwargs):
         block_size=BLOCK,
         head_size=HEAD,
         entry_local=True,
-        slot_onehot=onehot,
+        slot_onehot=tensors.slot_onehot,
+        # Eager index_copy takes only an int64 index; the device kernel keeps int32.
+        cell_pieces=None if tensors.cell_pieces is None else tensors.cell_pieces.long(),
         **kwargs,
     )
 
@@ -573,7 +592,7 @@ def test_shared_slots_walk_the_active_blocks():
         num_kv_heads=1,
         _attn_bucketer=SimpleNamespace(shared_slot_seqs=1, shared_slots=32),
     )
-    (_, _, _, _, page_ids, mask), _ = SpyreAttentionMetadataBuilder._shared_slot_tensors(
+    tensors = SpyreAttentionMetadataBuilder._shared_slot_tensors(
         owner,
         [0],
         SharedSlotPlan(1, None, [4]),
@@ -583,6 +602,132 @@ def test_shared_slots_walk_the_active_blocks():
         active,
         [tiles],
     )
+    page_ids, mask = tensors.fields[4:]
     assert page_ids[:4, 0].tolist() == [16, 17, 18, 19]
     assert torch.equal(mask[:4, 0, 0, 0], tiles[:, 0])
     assert mask[4:].isneginf().all()
+
+
+# Batches packed into their fewest chunks: block slots that serve several sequences, sequences
+# split over several block slots, and idle block slots.
+_SWITCHING_BATCHES = [
+    pytest.param([30] + [1] * 31, id="30+31x1"),
+    pytest.param([256] + [8] * 31, id="256+31x8"),
+    pytest.param([200] * 4 + [4] * 28, id="4x200+28x4"),
+    pytest.param([250] + [20] * 15, id="250+15x20"),
+    pytest.param([235, 5, 5, 5, 5], id="235+4x5"),
+    pytest.param([64] * 8, id="8x64"),
+    pytest.param([3], id="one_short_31_idle_slots"),
+]
+
+
+def _switching_case(blocks, kv, **kwargs):
+    tensors, block_table, stacks, num_pages = _shared_slot_case(
+        blocks, 32, kv, switching=True, **kwargs
+    )
+    k_pages, v_pages = _slot_pages(num_pages, kv)
+    query = torch.randn(len(blocks), kv, 4, HEAD)
+    return tensors, block_table, stacks, k_pages, v_pages, query
+
+
+def _check_against_reference(blocks, kv, q, **kwargs):
+    tensors, block_table, stacks, k_pages, v_pages, query = _switching_case(blocks, kv, **kwargs)
+    got = _run_shared_slots(query, k_pages, v_pages, tensors, kv, q)
+    n = len(blocks)
+    assert got.shape == (32, kv * q, HEAD)
+    assert torch.isfinite(got).all()
+    torch.testing.assert_close(
+        got[:n],
+        _per_seq_reference(query, k_pages, v_pages, block_table, stacks, kv, q),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    assert torch.equal(got[n:], got[:1].expand(32 - n, -1, -1))
+    return tensors
+
+
+@pytest.mark.parametrize("blocks", _SWITCHING_BATCHES)
+def test_switching_block_slots_match_reference(blocks):
+    """Each row merges every state that read its sequence, across block slots."""
+    tensors = _check_against_reference(blocks, 2, 4)
+    assert tensors.slot_onehot.shape[0] == 64
+
+
+def test_a_block_slot_serves_several_sequences():
+    """31 one-page sequences beside one of 5, four chunks deep: a block slot holds up to four
+    sequences in turn."""
+    tensors = _check_against_reference([1] * 31 + [5], 2, 4, num_chunks=4)
+    assert max(len(set(col.tolist())) for col in tensors.cell_pieces.t()) == 4
+
+
+@pytest.mark.parametrize("cap", [0.0, 2.0])
+def test_switching_sinks_count_once_per_sequence(cap):
+    kv, q, blocks = 2, 4, [235, 5, 5, 5, 5]
+    tensors, block_table, stacks, k_pages, v_pages, query = _switching_case(blocks, kv)
+    sinks = torch.randn(kv, q, 1) * 3
+    sinks[0, 0] = 20.0
+    sinks[-1, -1] = -20.0
+    got = _run_shared_slots(
+        query, k_pages, v_pages, tensors, kv, q, logits_soft_cap=cap, sinks=sinks
+    )
+    torch.testing.assert_close(
+        got[: len(blocks)],
+        _per_seq_reference(query, k_pages, v_pages, block_table, stacks, kv, q, cap, sinks),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+
+def test_switching_reads_float8_pages_and_scales_values():
+    kv, q, blocks = 2, 4, [30] + [1] * 31
+    tensors, block_table, stacks, k_pages, v_pages, query = _switching_case(blocks, kv)
+    k8, v8 = k_pages.to(torch.float8_e4m3fn), v_pages.to(torch.float8_e4m3fn)
+    got = _run_shared_slots(query, k8, v8, tensors, kv, q, v_scale=0.5)
+    expected = _per_seq_reference(
+        query, k8.to(query.dtype), v8.to(query.dtype), block_table, stacks, kv, q
+    )
+    torch.testing.assert_close(got[: len(blocks)], expected * 0.5, atol=1e-4, rtol=1e-4)
+
+
+def test_switching_padding_rows_stay_finite_beside_a_dominant_slot():
+    _check_against_reference([235, 5, 5, 5, 5], 2, 4, first_block_offset=-500.0)
+
+
+def test_switching_keeps_a_sequence_without_blocks_finite():
+    """A decode sequence with no blocks reads one fully masked cell, here right after block
+    slot 0 moves on from another sequence. Its row stays finite and the others match the
+    reference."""
+    from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
+    from spyre_inference.v1.attention.spyre_attn_bucketer import SharedSlotPlan
+
+    kv, q, blocks = 2, 4, [3, 0, 1]
+    block_table = torch.tensor([[1, 2, 3], [0, 0, 0], [4, 0, 0]], dtype=torch.int32)
+    stacks = [torch.zeros(3, 1, BLOCK), torch.zeros(1, 1, BLOCK), torch.zeros(1, 1, BLOCK)]
+    stacks[0][-1, 0, 2:] = float("-inf")
+    owner = SimpleNamespace(
+        block_size=BLOCK,
+        model_dtype=torch.float32,
+        num_kv_heads=kv,
+        _attn_bucketer=SimpleNamespace(shared_slot_seqs=4, shared_slots=32),
+    )
+    pieces = (((0, 2), (1, 1)), ((0, 1), (2, 1)))
+    tensors = SpyreAttentionMetadataBuilder._shared_slot_tensors(
+        owner,
+        [0, 1, 2],
+        SharedSlotPlan(3, None, [], pieces),
+        blocks,
+        block_table,
+        torch.arange(4),
+        None,
+        stacks,
+    )
+    # States 0-3 are the four pieces; 35, the last of 32 + 4, takes the idle block slots.
+    assert tensors.cell_pieces[:, :3].tolist() == [[0, 2, 35], [0, 3, 35], [1, 3, 35]]
+    k_pages, v_pages = _slot_pages(5, kv)
+    query = torch.randn(3, kv, q, HEAD)
+    got = _run_shared_slots(query, k_pages, v_pages, tensors, kv, q)
+    assert torch.isfinite(got).all()
+    reference = _per_seq_reference(
+        query[[0, 2]], k_pages, v_pages, block_table[[0, 2]], [stacks[0], stacks[2]], kv, q
+    )
+    torch.testing.assert_close(got[[0, 2]], reference, atol=1e-4, rtol=1e-4)

@@ -1072,6 +1072,7 @@ def test_an_unstaged_query_reaches_the_batched_kernel_through_the_staging_buffer
         bs,
         out,
         slot_onehot=None,
+        cell_pieces=None,
     ):
         batched_calls.append((query_dev, out))
         # The rows the kernel writes: the seq bucket's, or the shared-slot kernel's.
@@ -2389,7 +2390,7 @@ def test_spyre_attn_one_page_masks_stale_slots(
 
 
 # Which batched decode kernels a decode batch of up to 32 sequences runs on.
-_BATCHED_DECODE_KERNELS = ["per_bucket", "shared_slots"]
+_BATCHED_DECODE_KERNELS = ["per_bucket", "shared_slots", "shared_slots_switching"]
 
 
 def _use_batched_decode_kernels(monkeypatch, kernels: str) -> None:
@@ -2402,6 +2403,9 @@ def _use_batched_decode_kernels(monkeypatch, kernels: str) -> None:
     )
     if kernels == "per_bucket":
         use_per_bucket_decode(monkeypatch)
+        return
+    monkeypatch.setenv("SPYRE_ATTN_SLOT_SWITCHING", "1" if kernels.endswith("_switching") else "0")
+    envs.clear_env_cache()
 
 
 @pytest.mark.parametrize(
@@ -2616,12 +2620,14 @@ def _spy_grouped_decode(monkeypatch) -> list[int]:
 @pytest.mark.parametrize(
     "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
 )
+@pytest.mark.parametrize("switching", ["0", "1"], ids=["one_sequence_per_slot", "switching"])
 def test_spyre_attn_shared_slot_grouped_decode_matches_reference(
-    default_vllm_config, monkeypatch, configure_compilation, configure_device
+    default_vllm_config, monkeypatch, configure_compilation, configure_device, switching
 ):
-    """One long sequence beside 31 short ones takes 32 chunks as one shared-slot call of 32
-    block slots and one chunk each as two. Each group writes all 32 rows; the store keeps every
-    row."""
+    """One long sequence of 32 pages beside 31 of one page, on 32 block slots. With one
+    sequence per block slot that takes 32 chunks as one shared-slot call and one chunk each
+    as two; each group writes all 32 rows and the store keeps every row. With switching block
+    slots it is one call of 2 chunks."""
     from vllm.config import get_current_vllm_config
 
     # 64 slots would fit the batch in one chunk.
@@ -2631,11 +2637,20 @@ def test_spyre_attn_shared_slot_grouped_decode_matches_reference(
         lambda *args, **kwargs: 32,
     )
     monkeypatch.setenv("SPYRE_JAGGED_DECODE", "1")
+    monkeypatch.setenv("SPYRE_ATTN_SLOT_SWITCHING", switching)
     envs.clear_env_cache()
     cfg = get_current_vllm_config()
     cfg.scheduler_config.max_num_seqs = 32
     cfg.model_config.max_model_len = 4096
     groups_run = _spy_grouped_decode(monkeypatch)
+    chunks_run: list[int] = []
+    run = SpyreAttentionImpl._run_batched_decode
+
+    def recording(self, query_dev, rep_row_ids, k_pages, v_pages, chunk_page_ids, *args):
+        chunks_run.append(chunk_page_ids.shape[0])
+        return run(self, query_dev, rep_row_ids, k_pages, v_pages, chunk_page_ids, *args)
+
+    monkeypatch.setattr(SpyreAttentionImpl, "_run_batched_decode", recording)
 
     _run_spyre_attn_test(
         seq_lens=[(1, 4096)] + [(1, 100)] * 31,
@@ -2645,7 +2660,12 @@ def test_spyre_attn_shared_slot_grouped_decode_matches_reference(
         configure_device=configure_device,
     )
 
-    assert groups_run == [2], f"expected one grouped step of two groups, got {groups_run}"
+    if switching == "0":
+        assert groups_run == [2], f"expected one grouped step of two groups, got {groups_run}"
+        assert chunks_run == [1, 1], chunks_run
+    else:
+        assert groups_run == [], f"expected one call, got grouped steps {groups_run}"
+        assert chunks_run == [2], chunks_run
 
 
 @pytest.mark.parametrize(

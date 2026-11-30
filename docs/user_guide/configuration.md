@@ -278,6 +278,24 @@ reaches what every sequence at `--max-model-len` needs and a batch never splits.
 Batches of more than 64 sequences keep their per-bucket kernels, and sliding-window layers keep
 their KV buckets. These kernels need the same torch-spyre as the dynamic chunk count above.
 
+#### Block slots that switch sequences
+
+Every sequence needs at least one of a chunk's block slots (64, or 32 for a layer group whose KV
+row is too wide for two pages per core), and a block slot stays with its sequence for the whole
+call. When a batch has nearly as many sequences as there are block slots, that leaves a long
+sequence few of them. Take one sequence of 60 pages beside 63 of one page, with 64 block slots:
+the long one gets a single block slot, so one call would run 60 chunks. Batched decode then
+splits the batch into two calls of one chunk each.
+
+`SPYRE_ATTN_SLOT_SWITCHING=1` lets a block slot of the shared-slot kernel move on to another
+sequence once one is done. Each call then runs the fewest chunks that hold all its pages: the
+same batch runs as one call of 2 chunks.
+
+The cost is more work in every chunk of every call, whether or not a block slot switches. Try it
+when decode batches often hold nearly as many sequences as block slots, with very uneven lengths
+(`--max-num-seqs` must be at least that large). The default, `0`, keeps one sequence per block
+slot.
+
 ## KV cache size
 
 The KV cache is sized by vLLM's own GPU worker code: after the weights load, it reads the

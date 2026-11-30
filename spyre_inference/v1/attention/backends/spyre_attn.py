@@ -73,6 +73,7 @@ from spyre_inference.v1.attention.spyre_attn_bucketer import (
     SpyreAttnBatchedDecodeBucket,
     SpyreAttnBucket,
     SpyreAttnBucketer,
+    shared_slot_pieces,
 )
 from spyre_inference.v1.worker import compile_guard
 
@@ -138,6 +139,7 @@ class BatchedDecodeGroup:
     chunk_range: DynamicRange | None
     shared_slot_seqs: int | None = None
     slot_onehot_cpu: torch.Tensor | None = None
+    cell_pieces_cpu: torch.Tensor | None = None
     rows_dev: torch.Tensor | None = None
     metadata: "SpyreAttentionMetadata | None" = None
 
@@ -160,6 +162,16 @@ class SpyrePagedKVCache(NamedTuple):
 
     k_pages: torch.Tensor
     v_pages: torch.Tensor
+
+
+class SharedSlotTensors(NamedTuple):
+    """A shared-slot call's inputs: the batched kernel's six fields at B=1 and J=slots, the
+    one-hot that merges its softmax states into rows, and with block slots that switch
+    sequences the state each cell updates (None without)."""
+
+    fields: tuple[int, int, int, torch.Tensor, torch.Tensor, torch.Tensor]
+    slot_onehot: torch.Tensor
+    cell_pieces: torch.Tensor | None
 
 
 def _to_device_with_page_range(
@@ -285,12 +297,15 @@ def batched_decode(
     mask_by_chunk: torch.Tensor,
     chunk_range: DynamicRange | None,
     slot_onehot: torch.Tensor | None = None,
+    cell_pieces: torch.Tensor | None = None,
     **kwargs: Any,
 ) -> torch.Tensor:
     """Run ``batched_decode_kernel`` once per chunk in ``chunk_page_ids``."""
     # The kernel loops over chunks the way the per-sequence kernels loop over pages, so
     # the same checks bound a dynamic chunk count.
-    _walked_pages(chunk_page_ids, mask_by_chunk, chunk_range)
+    num_chunks = _walked_pages(chunk_page_ids, mask_by_chunk, chunk_range)
+    if cell_pieces is not None and chunk_range is not None:
+        torch._check(cell_pieces.shape[0] == num_chunks)
     return batched_decode_kernel(
         chunk_page_ids=chunk_page_ids,
         mask_by_chunk=mask_by_chunk,
@@ -298,6 +313,7 @@ def batched_decode(
             slot_onehot is not None or chunk_range is not None or chunk_page_ids.shape[0] > 1
         ),
         slot_onehot=slot_onehot,
+        cell_pieces=cell_pieces,
         **kwargs,
     )
 
@@ -531,9 +547,15 @@ class SpyreAttentionMetadata(AttentionMetadata):
     # Shared-slot mode: the gather is the B=1, J=slots one above, and the kernel writes
     # shared_slot_seqs output rows. None otherwise.
     shared_slot_seqs: int | None = None
-    # [slots, shared_slot_seqs, 1, 1, 1] model dtype: the rows each block slot counts towards.
+    # [states, shared_slot_seqs, 1, 1, 1] model dtype: the rows each softmax state counts
+    # towards. One state per block slot (shared_slots), or with block slots that switch
+    # sequences the call's pre-allocated states (shared_slot_pieces).
     slot_onehot_cpu: torch.Tensor | None = None
     slot_onehot_dev: torch.Tensor | None = None
+    # With block slots that switch sequences, [chunks, 32] int32: the state each cell updates.
+    # None otherwise.
+    cell_pieces_cpu: torch.Tensor | None = None
+    cell_pieces_dev: torch.Tensor | None = None
     decode_groups: list[BatchedDecodeGroup] | None = None
 
     # Which one it is *is* the path selection: one rectangle for the dense path, a list
@@ -1166,6 +1188,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         chunk_range = None
         shared_slot_seqs = None
         slot_onehot_cpu = None
+        cell_pieces_cpu = None
         decode_groups = None
         decode_uniformity = 0.0
         if not per_seq_only and num_decode_seqs > 0:
@@ -1195,7 +1218,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                 prefix = list(range(num_decode_seqs))
                 if isinstance(plan, SharedSlotPlan):
                     shared_slot_seqs = self._attn_bucketer.shared_slot_seqs
-                    fields, slot_onehot_cpu = self._shared_slot_tensors(prefix, plan, *rest)
+                    fields, slot_onehot_cpu, cell_pieces_cpu = self._shared_slot_tensors(
+                        prefix, plan, *rest
+                    )
                 else:
                     fields = self._batched_decode_tensors(prefix, plan, *rest)
                 (
@@ -1250,6 +1275,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             chunk_range=chunk_range,
             shared_slot_seqs=shared_slot_seqs,
             slot_onehot_cpu=slot_onehot_cpu,
+            cell_pieces_cpu=cell_pieces_cpu,
             decode_groups=decode_groups,
         )
 
@@ -1276,40 +1302,91 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
         query_start_loc: torch.Tensor,
         active_block_indices: list | None,
         attention_mask_stacks: list[torch.Tensor],
-    ) -> tuple[tuple[int, int, int, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
+    ) -> SharedSlotTensors:
         """The shared-slot kernel's inputs, in the batched kernel's layout at B=1 and
-        J=slots, and the ``[slots, rows, 1, 1, 1]`` one-hot that merges them.
+        J=slots, and the ``[states, rows, 1, 1, 1]`` one-hot that merges its softmax states.
 
-        Member i takes ``plan.slots[i]`` consecutive block slots, and at chunk c its slot k
-        reads block ``c * plan.slots[i] + k``. A spare slot reads page 0 under an all--inf
-        mask and is in no row. A row past the members sums row 0's slots, so it is finite.
+        One sequence per block slot: member i takes ``plan.slots[i]`` consecutive block slots,
+        and at chunk c its slot k reads block ``c * plan.slots[i] + k``; slot k's state is
+        state k. Switching: block slot k reads ``plan.pieces[k]`` in order, each piece the next
+        pages of its member, and piece p of the call updates state p. A block slot's cells past
+        its last piece read a masked page into that piece, which leaves it unchanged; an idle
+        block slot updates the last state, which is in no row. A spare cell reads page 0 under
+        an all--inf mask. A row past the members sums row 0's states, so it is finite.
         """
         slots = self._attn_bucketer.shared_slots
         rows = self._attn_bucketer.shared_slot_seqs
         assert rows is not None and len(members) <= rows
         num_chunks = plan.num_chunks
         block_size = self.block_size
-        rep_row_ids = torch.zeros(slots, dtype=torch.int32)
-        slot_onehot = torch.zeros(slots, rows, dtype=self.model_dtype)
         page_ids = torch.zeros(num_chunks, slots, dtype=torch.int32)
         mask = torch.full((num_chunks, slots, block_size), float("-inf"), dtype=self.model_dtype)
-        first = 0
-        for row, (m, width) in enumerate(zip(members, plan.slots, strict=True)):
-            n_blocks = blocks_per_seq[m]
-            span = num_chunks * width
-            assert n_blocks <= span
-            # Position i is the i-th ACTIVE block, matching the mask tiles.
-            cols = slice(n_blocks) if active_block_indices is None else active_block_indices[m]
-            seq_pages = torch.zeros(span, dtype=torch.int32)
-            seq_pages[:n_blocks] = block_table[m, cols]
-            seq_mask = mask.new_full((span, block_size), float("-inf"))
-            seq_mask[:n_blocks] = attention_mask_stacks[m][:n_blocks, 0]
-            own = slice(first, first + width)
-            page_ids[:, own] = seq_pages.reshape(num_chunks, width)
-            mask[:, own] = seq_mask.reshape(num_chunks, width, block_size)
-            rep_row_ids[own] = int(query_start_loc[m])
-            slot_onehot[own, row] = 1
-            first += width
+        cell_pieces = None
+        if plan.pieces is None:
+            rep_row_ids = torch.zeros(slots, dtype=torch.int32)
+            slot_onehot = torch.zeros(slots, rows, dtype=self.model_dtype)
+            first = 0
+            for row, (m, width) in enumerate(zip(members, plan.slots, strict=True)):
+                n_blocks = blocks_per_seq[m]
+                span = num_chunks * width
+                assert n_blocks <= span
+                # Position i is the i-th ACTIVE block, matching the mask tiles.
+                cols = slice(n_blocks) if active_block_indices is None else active_block_indices[m]
+                seq_pages = torch.zeros(span, dtype=torch.int32)
+                seq_pages[:n_blocks] = block_table[m, cols]
+                seq_mask = mask.new_full((span, block_size), float("-inf"))
+                seq_mask[:n_blocks] = attention_mask_stacks[m][:n_blocks, 0]
+                own = slice(first, first + width)
+                page_ids[:, own] = seq_pages.reshape(num_chunks, width)
+                mask[:, own] = seq_mask.reshape(num_chunks, width, block_size)
+                rep_row_ids[own] = int(query_start_loc[m])
+                slot_onehot[own, row] = 1
+                first += width
+        else:
+            assert len(plan.pieces) <= slots
+            num_pieces = shared_slot_pieces(rows, slots)
+            idle = num_pieces - 1
+            # The pieces in Python first, then one gather per member: per-piece tensor writes
+            # would cost the host far more.
+            starts = query_start_loc.tolist()
+            rep = [0] * num_pieces
+            piece_members: list[int] = []
+            col_pieces = [[idle] * num_chunks for _ in range(slots)]
+            # Per member, the cells reading its blocks 0, 1, ..., in that order.
+            cells: list[list[int]] = [[] for _ in members]
+            cursor = [0] * len(members)
+            for k, col in enumerate(plan.pieces):
+                cell = 0
+                for row, pages in col:
+                    piece = len(piece_members)
+                    m = members[row]
+                    # A member with no blocks reads its one piece fully masked.
+                    real = max(0, min(pages, blocks_per_seq[m] - cursor[row]))
+                    cells[row].extend(range(cell * slots + k, (cell + real) * slots + k, slots))
+                    col_pieces[k][cell : cell + pages] = [piece] * pages
+                    rep[piece] = starts[m]
+                    piece_members.append(row)
+                    cursor[row] += pages
+                    cell += pages
+                assert cell <= num_chunks
+                col_pieces[k][cell:] = [len(piece_members) - 1] * (num_chunks - cell)
+            assert len(piece_members) <= idle
+            flat_pages, flat_mask = page_ids.view(-1), mask.view(-1, block_size)
+            for row, m in enumerate(members):
+                n_blocks = len(cells[row])
+                assert n_blocks == blocks_per_seq[m]
+                if not n_blocks:
+                    continue
+                own = torch.tensor(cells[row])
+                cols = slice(n_blocks) if active_block_indices is None else active_block_indices[m]
+                flat_pages[own] = block_table[m, cols]
+                flat_mask[own] = attention_mask_stacks[m][:n_blocks, 0]
+            rep_row_ids = torch.tensor(rep, dtype=torch.int32)
+            slot_onehot = torch.zeros(num_pieces, rows, dtype=self.model_dtype)
+            slot_onehot[list(range(len(piece_members))), piece_members] = 1
+            # Built chunk by chunk: a transposed one-chunk table keeps a stride of 1 on its
+            # chunk axis, which the reserved upload maps onto the stick.
+            cell_pieces = torch.tensor(list(zip(*col_pieces)), dtype=torch.int32)
         slot_onehot[:, len(members) :] = slot_onehot[:, :1]
         # The KV axis is materialized, as in _batched_decode_tensors.
         mask_by_chunk = (
@@ -1326,7 +1403,9 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             mask_by_chunk,
         )
         # The carry's rank, so every input of the merge's pointwise ops has it too.
-        return fields, slot_onehot.reshape(slots, rows, 1, 1, 1)
+        return SharedSlotTensors(
+            fields, slot_onehot.reshape(slot_onehot.shape[0], rows, 1, 1, 1), cell_pieces
+        )
 
     def _batched_decode_tensors(
         self,
@@ -1478,10 +1557,10 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             members.sort()
             plan = group_plan(members)
             assert plan is not None
-            shared_slot_seqs = slot_onehot = None
+            shared_slot_seqs = slot_onehot = cell_pieces = None
             if isinstance(plan, SharedSlotPlan):
                 shared_slot_seqs = bucketer.shared_slot_seqs
-                fields, slot_onehot = self._shared_slot_tensors(members, plan, *rest)
+                fields, slot_onehot, cell_pieces = self._shared_slot_tensors(members, plan, *rest)
             else:
                 fields = self._batched_decode_tensors(members, plan, *rest)
             out.append(
@@ -1492,6 +1571,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
                     chunk_range=plan.chunk_range,
                     shared_slot_seqs=shared_slot_seqs,
                     slot_onehot_cpu=slot_onehot,
+                    cell_pieces_cpu=cell_pieces,
                 )
             )
         return out
@@ -1944,12 +2024,13 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                 len(variants),
             )
         logger.info(
-            "Recorded %d/%d per-seq and %d/%d batched-decode attention variants in %.2fs.",
+            "Recorded %d/%d per-seq and %d/%d batched-decode attention variants in %.2fs%s.",
             recorded,
             len(variants),
             recorded_decode,
             len(decode_variants),
             time.time() - t_start,
+            ", shared block slots switching sequences" if bucketer.slot_switching else "",
         )
         return recorded + recorded_decode
 
@@ -2311,6 +2392,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         assert attn_metadata.chunk_page_ids_dev is not None
         assert attn_metadata.mask_by_chunk_dev is not None
         assert (attn_metadata.shared_slot_seqs is None) == (attn_metadata.slot_onehot_dev is None)
+        assert (attn_metadata.cell_pieces_cpu is None) == (attn_metadata.cell_pieces_dev is None)
         # The kernel's store writes out[:out_rows] -- the seq bucket or the shared-slot rows,
         # not the real count -- into the staging buffers warmup recorded with.
         q_staging, _ = self._staging_buffers(query_dev.device)
@@ -2330,6 +2412,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             block_size,
             output,
             attn_metadata.slot_onehot_dev,
+            attn_metadata.cell_pieces_dev,
         )
 
     def _grouped_decode_preconditions_met(
@@ -2373,6 +2456,8 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
                     shared_slot_seqs=group.shared_slot_seqs,
                     slot_onehot_cpu=group.slot_onehot_cpu,
                     slot_onehot_dev=None,
+                    cell_pieces_cpu=group.cell_pieces_cpu,
+                    cell_pieces_dev=None,
                     decode_groups=None,
                 )
                 self._mirror_batched_decode_indices(group.metadata, device)
@@ -2402,9 +2487,11 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         assert attn_metadata.chunk_page_ids_cpu is not None
         assert attn_metadata.mask_by_chunk_cpu is not None
         attn_metadata.rep_row_ids_dev = convert(attn_metadata.rep_row_ids_cpu, device=device)
+        pieces = None
         if attn_metadata.shared_slot_seqs is not None:
             assert attn_metadata.slot_onehot_cpu is not None
             attn_metadata.slot_onehot_dev = convert(attn_metadata.slot_onehot_cpu, device=device)
+            pieces = attn_metadata.cell_pieces_cpu
         # TEMPORARY until torch-spyre#4603 is validated: each page ID gets its own
         # stick. Preserve the CPU metadata shapes used by the recorder and dispatch.
         b = attn_metadata.padded_num_seqs
@@ -2440,11 +2527,22 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             attn_metadata.mask_by_chunk_dev = mask.to(  # ty: ignore[no-matching-overload]
                 device, dynamic=dynamic, device_layout=mask_layout
             )
+            if pieces is not None:
+                # Chunk-major like the mask, so only this batch's chunks are copied.
+                pieces_layout = row_outermost_layout(
+                    (chunk_range["max"], pieces.shape[1]), pieces.dtype
+                )
+                assert pieces_layout is not None
+                attn_metadata.cell_pieces_dev = pieces.to(  # ty: ignore[no-matching-overload]
+                    device, dynamic=dynamic, device_layout=pieces_layout
+                )
             return
         attn_metadata.chunk_page_ids_dev = convert(
             idx, device=device, device_layout=temporary_chunk_major_page_index_layout(c, e)
         )
         attn_metadata.mask_by_chunk_dev = convert(mask, device=device)
+        if pieces is not None:
+            attn_metadata.cell_pieces_dev = convert(pieces, device=device)
 
     def _run_batched_decode(
         self,
@@ -2460,6 +2558,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         block_size: int,
         out: torch.Tensor,
         slot_onehot: torch.Tensor | None = None,
+        cell_pieces: torch.Tensor | None = None,
     ) -> None:
         scale, v_scale = self._read_scales()
         _run_with_capped_cores(
@@ -2484,6 +2583,7 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             v_scale=v_scale,
             sinks=self._device_sinks(query_dev.device),
             slot_onehot=slot_onehot,
+            cell_pieces=cell_pieces,
         )
 
     def build_index_tables(
