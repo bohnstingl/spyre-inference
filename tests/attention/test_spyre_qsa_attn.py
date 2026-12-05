@@ -185,7 +185,9 @@ def test_qsa_mask_keeps_the_fp32_top_groups(device, kv_len, query_len, topk_grou
 
 
 @torch.inference_mode()
-def _run_qsa_attention(seq_lens: list[tuple[int, int]], device: torch.device, monkeypatch) -> None:
+def _run_qsa_attention(
+    seq_lens: list[tuple[int, int]], device: torch.device, monkeypatch, block: int = BLOCK
+) -> None:
     """``SpyreQsaAttentionImpl.forward`` through the builder's metadata, against fp32
     attention over the reference selection."""
     from vllm.config import get_current_vllm_config
@@ -206,10 +208,10 @@ def _run_qsa_attention(seq_lens: list[tuple[int, int]], device: torch.device, mo
     query_lens, kv_lens = [s[0] for s in seq_lens], [s[1] for s in seq_lens]
     num_tokens = sum(query_lens)
     num_pages = 128
-    width = -(-max(kv_lens) // BLOCK)
-    block_tables = random_block_tables(kv_lens, width, BLOCK, num_pages)
+    width = -(-max(kv_lens) // block)
+    block_tables = random_block_tables(kv_lens, width, block, num_pages)
     slots_all = [
-        [int(block_tables[s, t // BLOCK]) * BLOCK + t % BLOCK for t in range(kv)]
+        [int(block_tables[s, t // block]) * block + t % block for t in range(kv)]
         for s, kv in enumerate(kv_lens)
     ]
     step_slots = torch.tensor(
@@ -219,7 +221,7 @@ def _run_qsa_attention(seq_lens: list[tuple[int, int]], device: torch.device, mo
         num_query_heads=HEADS,
         num_kv_heads=KV_HEADS,
         head_size=HEAD,
-        block_size=BLOCK,
+        block_size=block,
         seq_lens=torch.tensor(kv_lens, dtype=torch.int32),
         query_start_loc=torch.tensor([0, *query_lens]).cumsum(0).to(torch.int32),
         block_table=block_tables,
@@ -245,7 +247,7 @@ def _run_qsa_attention(seq_lens: list[tuple[int, int]], device: torch.device, mo
         index_staging=staging,
     )
     spec = AttentionSpec(
-        block_size=BLOCK, num_kv_heads=KV_HEADS, head_size=HEAD, dtype=torch.float16
+        block_size=block, num_kv_heads=KV_HEADS, head_size=HEAD, dtype=torch.float16
     )
     kv_cache = impl.allocate_pages(num_pages, spec, device)
     impl.allocate_extra_pages(num_pages, spec, device)
@@ -270,12 +272,13 @@ def _run_qsa_attention(seq_lens: list[tuple[int, int]], device: torch.device, mo
     (q_buf,) = staging.buffers(device)
     q_buf[:num_tokens] = convert(index_q.half(), device)
     output = torch.full_like(query, float("nan")).to(device)
-    masked = []
+    masks = []
     real_mask = qsa_module._qsa_mask_compiled
 
     def spy_mask(**kwargs):
-        masked.append(kwargs["page_index_table"].shape[0])
-        return real_mask(**kwargs)
+        mask = real_mask(**kwargs)
+        masks.append(mask.cpu().float())
+        return mask
 
     monkeypatch.setattr(qsa_module, "_qsa_mask_compiled", spy_mask)
     impl.forward(
@@ -289,10 +292,11 @@ def _run_qsa_attention(seq_lens: list[tuple[int, int]], device: torch.device, mo
         extra_inputs=[q_buf],
     )
 
-    expected, start, first = [], 0, 0
+    assert len(masks) == sum(kv > qsa.dense_up_to for kv in kv_lens), len(masks)
+    expected, start, first, walked = [], 0, 0, iter(masks)
     for s, (q_len, kv_len) in enumerate(seq_lens):
         q_pos = kv_len - q_len + torch.arange(q_len)
-        keep, *_ = _reference_selection(
+        keep, scores, visible, kth = _reference_selection(
             raw[first : first + kv_len].float(),
             index_q[start : start + q_len],
             q_pos,
@@ -300,13 +304,22 @@ def _run_qsa_attention(seq_lens: list[tuple[int, int]], device: torch.device, mo
             indexer.rope,
             qsa.topk_groups,
         )
+        if kv_len > qsa.dense_up_to:
+            # The device's selection, checked against fp32 up to fp16 near-ties at the
+            # k-th group; the attention is then checked under that selection.
+            stack = next(walked)[:, :q_len]
+            keep = (stack.transpose(0, 1).reshape(q_len, -1) > FLOOR / 2)[:, :kv_len]
+            n = (q_pos.max() + 1) // RATIO
+            got_groups = keep[:, : n * RATIO].view(q_len, -1, RATIO).all(-1)
+            missing = scores.shape[1] - got_groups.shape[1]
+            got_groups = torch.cat([got_groups, torch.zeros(q_len, missing, dtype=torch.bool)], 1)
+            _assert_selection(got_groups, scores, visible, kth, qsa.topk_groups)
         k = keys[first : first + kv_len].float().repeat_interleave(HEADS // KV_HEADS, dim=1)
         v = values[first : first + kv_len].float().repeat_interleave(HEADS // KV_HEADS, dim=1)
         logits = torch.einsum("qhd,khd->hqk", query[start : start + q_len].float(), k) * HEAD**-0.5
         logits = logits.masked_fill(~keep[None], float("-inf"))
         expected.append(torch.einsum("hqk,khd->qhd", logits.softmax(-1), v))
         start, first = start + q_len, first + kv_len
-    assert len(masked) == sum(kv > qsa.dense_up_to for kv in kv_lens), masked
     # fp16 attention over thousands of keys, and fp16 near-ties at the k-th group.
     assert_close_outliers(
         output.cpu().float(),
@@ -335,6 +348,22 @@ def test_qsa_attention_attends_to_the_selection(
     """Past the budget the paged walk attends only to what QSA selects; a sequence below
     it in the same step stays dense and skips the mask."""
     _run_qsa_attention(seq_lens, device, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "seq_lens",
+    [
+        pytest.param([(64, 3000)], id="prefill_past_budget"),
+        pytest.param([(1, 2600)], id="decode_past_budget"),
+    ],
+)
+def test_qsa_attention_at_hybrid_page_size(
+    default_vllm_config, tp_group, device, seq_lens, monkeypatch
+):
+    """At the 1024-token pages a hybrid model's attention gets (its block size grows to the
+    Mamba page), a page's 256 index groups span several sticks, so the mask loop gathers
+    RoPE rows by a multi-stick position row."""
+    _run_qsa_attention(seq_lens, device, monkeypatch, block=1024)
 
 
 def test_dense_bound_is_the_longest_context_that_keeps_every_token():

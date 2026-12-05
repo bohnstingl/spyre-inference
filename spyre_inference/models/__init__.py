@@ -114,6 +114,9 @@ def register_models() -> None:
     """
     from vllm.model_executor.models import ModelRegistry
 
+    from spyre_inference.models.qwen4_config import register_qwen4_moe_config
+
+    register_qwen4_moe_config()
     models = spyre_models()
     known = ModelRegistry.get_supported_archs()
     unknown = sorted(arch for arch in models if arch not in known)
@@ -166,7 +169,7 @@ def apply_prelaunch_overrides(engine_args: EngineArgs) -> None:
     plugin leaves that to the worker, too late for an in-process engine, which by then
     has cached the upstream class of a multimodal architecture such as CLIP.
     """
-    from spyre_inference.models import clip, gemma4, muse_glimmer
+    from spyre_inference.models import clip, gemma4, muse_glimmer, qwen4_config
     from spyre_inference.models._prelaunch import load_hf_config
 
     register_models()
@@ -177,3 +180,4 @@ def apply_prelaunch_overrides(engine_args: EngineArgs) -> None:
     gemma4.force_text_backbone(engine_args, hf_config)
     clip.force_disable_chunked_prefill(engine_args, hf_config)
     muse_glimmer.disable_vision(engine_args, hf_config)
+    qwen4_config.serve_text_only(engine_args, hf_config)

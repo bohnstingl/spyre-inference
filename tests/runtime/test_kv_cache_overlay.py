@@ -206,16 +206,40 @@ def test_a_mamba_hybrid_shares_states_per_slot_beside_the_attention_pages(record
         assert len(sharing) == 1 and sharing[0].endswith(".attn")
 
 
-def test_mamba_layers_with_other_states_at_one_offset_are_rejected(recorded):
-    """Sharing a state tuple is only sound when every layer at the offset has its shapes."""
+def test_mamba_layers_with_other_states_at_one_offset_get_their_own(recorded):
+    """Layers at one offset share a state tuple only with layers of their shapes: Qwen4's
+    PLE conv state sits on a GatedDeltaNet layer's bytes upstream."""
     specs = _nemotron_h_4b()
     config = _kv_cache_config(_config(block_size=512), specs, num_blocks=10)
     mamba_group = config.kv_cache_groups[1]
     narrow = replace(mamba_group.kv_cache_spec, shapes=((3, 64), (112, 64, 128)))
     config.kv_cache_groups[1] = replace(mamba_group, kv_cache_spec=narrow)
 
-    with pytest.raises(NotImplementedError, match="Mamba states .* differ"):
-        kv_cache_setup.allocate_spyre_kv_caches(config, {}, {}, torch.device("cpu"))
+    kv_caches = kv_cache_setup.allocate_spyre_kv_caches(config, {}, {}, torch.device("cpu"))
+
+    allocations = [(call[2], call[3]) for call in recorded if call[0] == "mamba"]
+    assert len(allocations) == 8  # per slot: the narrow group's states and everyone else's
+    narrow_layers = set(mamba_group.layer_names)
+    for spec, states in allocations:
+        sharing = {name for name, cache in kv_caches.items() if cache is states}
+        assert sharing <= narrow_layers if spec is narrow else not sharing & narrow_layers
+        assert len(sharing) == (1 if spec is narrow else 5)
+
+
+def test_mamba_states_of_another_shape_at_one_offset_are_budgeted_apart():
+    """A Mamba layer whose states differ from the others' at its offset (Qwen4's PLE conv
+    beside GatedDeltaNet) adds its own state bytes to the block's tensors."""
+    specs = _nemotron_h_4b()
+    conv = replace(specs["layers.0.mixer"], shapes=((9, 8192),), dtypes=(torch.float16,))
+    specs["layers.1.ple"] = conv
+    layout = _kv_block_layout(_config(block_size=512), specs)
+
+    assert layout is not None
+    _, tensor_bytes, _ = layout
+    # One layer of its own spec makes upstream group every layer alone: one slot per kind.
+    attn = specs["layers.7.attn"].page_size_bytes
+    conv_bytes, ssm_bytes = 3 * 9216 * 2, 112 * 64 * 128 * 2
+    assert sorted(tensor_bytes) == sorted([attn // 2] * 2 + [conv_bytes, ssm_bytes, 9 * 8192 * 2])
 
 
 def test_a_mamba_hybrid_is_sized_per_slot_and_kind():

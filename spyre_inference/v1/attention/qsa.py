@@ -54,7 +54,7 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
 
 from spyre_inference.custom_ops.rms_norm import rms_norms_in_activation_dtype
-from spyre_inference.custom_ops.utils import convert
+from spyre_inference.custom_ops.utils import convert, row_outermost_layout
 from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyreAttentionBackend,
     _compile_with_dynamic_count,
@@ -267,18 +267,28 @@ class SpyreQsaAttentionImpl(SpyreIndexedAttentionImpl):
         """``[num_blocks, groups]``: each group's first position along the walk.
 
         QSA has no window, so walk index ``b`` is the sequence's block ``b``; a padded walk
-        repeats its last block, whose groups the base mask hides.
+        repeats its last block, whose groups the base mask hides. Pages are outermost on
+        the device once a page's groups span several sticks (block sizes past 128 at
+        compress ratio 4): the mask loop gathers RoPE rows by one page's row per trip,
+        and under the default tiling that row's sticks are not adjacent.
         """
         key = (num_blocks, None if page_range is None else tuple(page_range.values()))
         table = self._group_positions.get(key)
         if table is None:
             ratio = self.qsa.compress_ratio
             starts = torch.arange(num_blocks)[:, None] * self.block_size
-            host = starts + torch.arange(self.block_size // ratio)[None] * ratio
-            if page_range is not None:
+            # int32, as the device holds it: a reserved layout must cover the host bytes.
+            host = (starts + torch.arange(self.block_size // ratio)[None] * ratio).int()
+            rows = num_blocks if page_range is None else page_range["max"]
+            layout = None
+            if device.type == "spyre":
+                layout = row_outermost_layout((rows, host.shape[1]), host.dtype)
+            if page_range is not None and layout is not None:
+                table = host.to(device, dynamic={0: page_range}, device_layout=layout)
+            elif page_range is not None:
                 table = _to_device_with_page_range(host, page_range, device)
             else:
-                table = convert(host, device=device)
+                table = convert(host, device=device, device_layout=layout)
             self._group_positions[key] = table
         return table
 
