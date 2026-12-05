@@ -49,6 +49,7 @@ from spyre_inference.models import register_models
 from spyre_inference.platform import _raise_dynamo_recompile_limits
 from spyre_inference.threading_config import apply_in_process_threading
 from spyre_inference.v1.worker import compile_guard
+from spyre_inference.v1.worker.kv_cache_setup import extra_page_tensor_bytes
 from spyre_inference.v1.worker.spyre import device_shims, kernels, triton_gate
 from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
 
@@ -140,6 +141,9 @@ def _kv_block_layout(
                 slot_tensors = [tensor.block_stride // 2] * 2
             tensors_by_slot.setdefault((offset, isinstance(spec, MambaSpec)), slot_tensors)
     tensors = [size for slot in tensors_by_slot.values() for size in slot]
+    tensors += extra_page_tensor_bytes(
+        vllm_config.compilation_config.static_forward_context, spec_by_layer
+    )
     per_request = _max_memory_usage_bytes_from_groups(builder, vllm_config, groups) // pool_bytes
     return pool_bytes, tensors, per_request
 
