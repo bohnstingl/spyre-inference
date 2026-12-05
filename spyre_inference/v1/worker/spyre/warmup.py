@@ -33,10 +33,10 @@ import torch
 from vllm.config import CompilationMode, VllmConfig
 from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.logger import init_logger
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
 from vllm.multimodal.encoder_budget import MultiModalBudget
 
-from spyre_inference.custom_ops.qwen_gdn_linear_attn import SpyreQwenGatedDeltaNetAttention
 from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -268,8 +268,11 @@ def _warm_mamba(runner: "SpyreModelRunnerV2", body_buckets: list[int]) -> None:
     if runner.compilation_config.mode is CompilationMode.NONE:
         return
     static_ctx = runner.compilation_config.static_forward_context
+    # Each Spyre Mamba-state layer (GatedDeltaNet, Qwen4's PLE conv) compiles its own kernels.
     mixers = [
-        layer for layer in static_ctx.values() if isinstance(layer, SpyreQwenGatedDeltaNetAttention)
+        layer
+        for layer in static_ctx.values()
+        if isinstance(layer, MambaBase) and hasattr(layer, "warm_kernels")
     ]
     if not mixers:
         return

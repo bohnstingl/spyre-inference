@@ -184,12 +184,36 @@ Adaptations worth knowing:
   attribute, so `models/gemma4_mm.py` re-registers it as a buffer that follows the model
   to the device; that runs even text-only, since the default load keeps the wrapper with
   every modality at 0.
-- **Qwen4** (`models/qwen4.py`, `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration`)
-  builds every QSA layer as `SpyreQsaAttention` (see
-  [Indexed attention](#indexed-attention)). Upstream constructs `Qwen4ExpQSAAttention`
-  inline, and its BF16 check fails on Spyre before there is an instance to retype, so the
-  model's constructor swaps that name in upstream's module for the duration of its own
-  `__init__` (`spyre_qsa_layers`).
+- **Qwen4** (`models/qwen4.py`, `models/qwen4_ple.py`; `Qwen4ExpForCausalLM` /
+  `Qwen4ExpForConditionalGeneration`, e.g. Qwen4-35B-A3B) builds upstream's text model
+  from Spyre pieces under the same weight names. Upstream runs its hyper-connections,
+  per-layer embedding (PLE) and QSA only as Triton and CUDA kernels, and QSA's BF16 check
+  fails before there is an instance to retype, so `SpyreQwen4ExpModel` builds its own
+  decoder layers (`SpyreQwen4ExpDecoderLayer`, a subclass of upstream's):
+    - GatedDeltaNet layers are upstream's, run by the Spyre OOT layer;
+    - QSA layers are `SpyreQsaAttention` (see [Indexed attention](#indexed-attention));
+    - the MoE blocks run on the `topk_softmax` recipe: softmax over all experts, top-k and
+      renormalizing equal a softmax over the top-k logits;
+    - the hyper-connections are `SpyreGatedResidual`, in PyTorch. Each layer applies its own
+      combines, as transformers does, so a block graph returns one tensor. The stream
+      expansion before the first block and the final mixer after the last are compiled
+      functions.
+
+  The PLE's n-gram table (41 GB) stays on the host as a plain attribute, which
+  `.to("spyre")` leaves behind. `SpyreQwen4ModelState`, upstream's Qwen4 state, hashes each
+  step's n-grams with upstream's code, looks the rows up on the host, and hands them to
+  the block graph as `ple_embeddings`. The PLE's dilated causal convolution keeps its
+  window as a Mamba conv state under upstream's short-conv spec. It is an opaque op whose
+  decode and prefill-chunk kernels read and write the state slots in-graph, as the
+  GatedDeltaNet kernels do. Upstream places that state on the same bytes as a
+  GatedDeltaNet layer's, so the KV cache setup allocates each distinct state shape at an
+  offset separately.
+
+  `qwen4_moe` checkpoints, which transformers 5.22 and vLLM before #71659 do not know,
+  parse as Qwen4Exp through an `AutoConfig` registration (`models/qwen4_config.py`). It
+  renames the architecture to `Qwen4ExpForConditionalGeneration`, as #71659 maps it, so
+  vLLM applies Qwen4Exp's config contract. The vision tower does not run on Spyre, so a
+  Qwen4 checkpoint is served text only (`language_model_only`).
 
 ### MoE expert weights
 
@@ -662,7 +686,9 @@ head-major kernels, buckets and recorder serve it unchanged
 - `SpyreIndexedAttentionImpl` builds each sequence's mask stack (`index_mask`) in
   `_run_page_attn`. A walk no longer than `dense_up_to` tokens keeps every token and skips
   it; batched decode, which builds its mask on the host, runs only while every decode is
-  that short. Warmup traces the mask kernel too.
+  that short. A declared page count serves dense and masked walks alike, as two graphs, so
+  warmup records every variant dense and then, where a walk can pass `dense_up_to`, the
+  per-sequence variants masked.
 - `ops/topk_threshold.py` finds the k-th score per query row by bisection: `torch.topk`
   takes k <= 128 on Spyre (torch-spyre#5854). Every reduction over the walk is a
   `for_each_tile` loop, so a declared page count serves every walk length. The count is
@@ -676,7 +702,10 @@ to a per-layer sidecar `[num_pages, block_size, 128]` addressed by the main atte
 block table; the impl allocates it beside its pages (`allocate_extra_pages`) and the
 worker budgets it (`extra_page_bytes`). The mask kernel pools a page's keys with a matmul,
 RMS-norms them, ropes them at each group's first position and scores them against the
-staged index queries. Up to 2051 tokens QSA is exactly dense attention. Its q/k and
+staged index queries. Its table of group positions keeps pages outermost: in a hybrid
+model the attention block size grows to the Mamba page (1024 tokens), whose 256 groups span
+several sticks, and the mask loop gathers RoPE rows by one page's positions per trip. Up to
+2051 tokens QSA is exactly dense attention. Its q/k and
 indexer norms run in the activation dtype (`rms_norms_in_activation_dtype`): through the
 fp32 IR op, a per-head norm's output reaches the RoPE after it wrong. Text only: a group
 is roped at its first token's index, which M-RoPE positions equal without images.

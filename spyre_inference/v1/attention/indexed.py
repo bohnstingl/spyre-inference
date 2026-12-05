@@ -97,7 +97,8 @@ class SpyreIndexedAttentionImpl(SpyreAttentionImpl):
         self.dense_up_to = dense_up_to
         self.index_staging = index_staging
         self._call: tuple[SpyreAttentionMetadata, tuple[torch.Tensor, ...] | None] | None = None
-        self._recording = False
+        # The walks a warmup pass traces: None outside warmup, else "dense" or "masked".
+        self._recording: str | None = None
 
     def index_mask(
         self,
@@ -115,13 +116,18 @@ class SpyreIndexedAttentionImpl(SpyreAttentionImpl):
         raise NotImplementedError
 
     def _walk_is_dense(self, num_blocks: int, page_range: DynamicRange | None) -> bool:
-        if self._recording:
-            # Warmup traces the mask kernel too: a declared page count serves every walk,
-            # a padded one only its own bucket.
-            return page_range is None and num_blocks * self.block_size <= self.dense_up_to
-        return num_blocks * self.block_size <= self.dense_up_to
+        dense = num_blocks * self.block_size <= self.dense_up_to
+        if page_range is None or self._recording is None:
+            return dense
+        # A declared page count serves dense and masked walks alike, as two graphs; warmup
+        # traces the kind its pass records.
+        return self._recording == "dense"
 
     def _decode_is_dense(self, attn_metadata: SpyreAttentionMetadata) -> bool:
+        if self._recording == "dense":
+            # A warmup variant's sequences span the bucket, past dense_up_to; serving runs
+            # batched decode only for dense walks, which the dense pass records.
+            return True
         num_decodes = attn_metadata.num_decode_seqs
         if not num_decodes:
             return True
@@ -138,11 +144,25 @@ class SpyreIndexedAttentionImpl(SpyreAttentionImpl):
         )
 
     def record_graphs(self, layer, kv_cache, builder, **kwargs) -> int:
-        self._recording = True
+        """Every variant with its walks dense (batched decode runs only dense), then the
+        per-sequence variants with their walks masked, if a walk can pass ``dense_up_to``."""
+        variants = builder.attn_bucketer.variants()
         try:
-            return super().record_graphs(layer, kv_cache, builder, **kwargs)
+            self._recording = "dense"
+            recorded = super().record_graphs(layer, kv_cache, builder, **kwargs)
+            if any(v.num_blocks * self.block_size > self.dense_up_to for v in variants):
+                self._recording = "masked"
+                recorded += self._record_all(
+                    variants,
+                    layer,
+                    kv_cache,
+                    builder,
+                    kv_cache[0].shape[0],
+                    kwargs.get("causal", True),
+                )
+            return recorded
         finally:
-            self._recording = False
+            self._recording = None
 
     def staging_buffers(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         # Allocated with the query staging, before any trace (see allocate_staging_buffers).

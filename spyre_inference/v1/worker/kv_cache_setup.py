@@ -110,6 +110,12 @@ def extra_page_tensor_bytes(static_ctx: dict[str, Any], layer_specs: dict[str, A
     return tensors
 
 
+def mamba_state_slot(offset: int, spec: MambaSpec) -> tuple[Any, ...]:
+    """The Mamba layers at ``offset`` whose states this one shares: those with the same
+    shapes and dtypes."""
+    return (offset, tuple(spec.shapes), tuple(spec.dtypes))
+
+
 def _allocate_mamba_states(
     num_blocks: int, spec: MambaSpec, device: torch.device
 ) -> tuple[torch.Tensor, ...]:
@@ -151,7 +157,7 @@ def allocate_spyre_kv_caches(
     }
     num_blocks = kv_cache_config.num_blocks
     pages_by_offset: dict[int, SpyrePagedKVCache] = {}
-    states_by_offset: dict[int, tuple[MambaSpec, tuple[torch.Tensor, ...]]] = {}
+    states_by_slot: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
     claimed: set[tuple[int, int]] = set()
     kv_caches: dict[str, SpyrePagedKVCache | tuple[torch.Tensor, ...]] = {}
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
@@ -168,16 +174,12 @@ def allocate_spyre_kv_caches(
             claimed.add((offset, group_id))
             if isinstance(spec, MambaSpec):
                 # Block IDs are unique across groups, so the groups' slots never collide.
-                if offset not in states_by_offset:
-                    states = _allocate_mamba_states(num_blocks, spec, device)
-                    states_by_offset[offset] = (spec, states)
-                first_spec, states = states_by_offset[offset]
-                if (spec.shapes, spec.dtypes) != (first_spec.shapes, first_spec.dtypes):
-                    raise NotImplementedError(
-                        f"{layer_name}: its Mamba states {spec.shapes} {spec.dtypes} differ "
-                        f"from those already at byte offset {offset}."
-                    )
-                kv_caches[layer_name] = states
+                # Layers with other states at the same bytes (Qwen4's PLE conv beside
+                # GatedDeltaNet) get their own, as Spyre allocates each state apart.
+                slot = mamba_state_slot(offset, spec)
+                if slot not in states_by_slot:
+                    states_by_slot[slot] = _allocate_mamba_states(num_blocks, spec, device)
+                kv_caches[layer_name] = states_by_slot[slot]
                 continue
             # The group's kernel block size from upstream, which can split a manager block
             # into several kernel blocks. Without an entry the kernels read whole manager blocks.

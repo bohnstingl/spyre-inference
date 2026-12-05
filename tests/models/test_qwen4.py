@@ -356,21 +356,44 @@ def test_qsa_layer_matches_transformers_on_qwen4_weights(long_context, tp_group,
     _assert_matches(_run_steps(layer, name, hidden, _schedule(2200, 300, 2), device), want, 2e-2)
 
 
-def test_qwen4_architectures_build_the_spyre_qsa_layer():
-    """Both Qwen4 architectures resolve to the Spyre adapters, and the adapter swaps the
-    QSA class only while upstream builds the model."""
+def test_qwen4_architectures_resolve_to_the_spyre_adapters():
+    """Both Qwen4Exp architectures name the Spyre adapters, which build Spyre QSA layers
+    without changing upstream's module."""
     from vllm.models.qwen4_exp.nvidia import model as qwen4_model
 
     from spyre_inference.models import spyre_models
-    from spyre_inference.models.qwen4 import spyre_qsa_layers
-    from spyre_inference.v1.attention.qsa import SpyreQsaAttention
+    from spyre_inference.models.qwen4 import SpyreQwen4ExpDecoderLayer
 
     models = spyre_models()
     assert models["Qwen4ExpForConditionalGeneration"].endswith(
         "qwen4:SpyreQwen4ExpForConditionalGeneration"
     )
     assert models["Qwen4ExpForCausalLM"].endswith("qwen4:SpyreQwen4ExpForCausalLM")
-    upstream = qwen4_model.Qwen4ExpQSAAttention
-    with spyre_qsa_layers():
-        assert qwen4_model.Qwen4ExpQSAAttention is SpyreQsaAttention
-    assert qwen4_model.Qwen4ExpQSAAttention is upstream
+    assert issubclass(SpyreQwen4ExpDecoderLayer, qwen4_model.Qwen4ExpDecoderLayer)
+    assert qwen4_model.Qwen4ExpQSAAttention.__module__.startswith("vllm.")
+
+
+def test_qwen4_moe_checkpoint_config_parses_as_qwen4_exp(tmp_path):
+    """A ``qwen4_moe`` checkpoint (Qwen4-35B-A3B) parses as Qwen4Exp with its
+    architecture renamed to the one vLLM knows: transformers 5.22 and this vLLM predate
+    ``qwen4_moe``."""
+    from transformers import AutoConfig, Qwen4ExpTextConfig
+
+    from spyre_inference.models import register_models
+
+    register_models()
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "layer_types": ["linear_attention"] * 3 + ["full_attention"],
+            "num_hidden_layers": 4,
+        },
+        "vision_config": {"model_type": "qwen4_moe_vision"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    parsed = AutoConfig.from_pretrained(tmp_path)
+    assert parsed.architectures == ["Qwen4ExpForConditionalGeneration"]
+    assert isinstance(parsed.text_config, Qwen4ExpTextConfig)
+    assert parsed.text_config.layer_types[3] == "indexed_attention"

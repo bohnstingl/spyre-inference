@@ -18,6 +18,7 @@ import logging
 import math
 import os
 from contextlib import AbstractContextManager, nullcontext
+from typing import Any
 
 import torch
 import torch._functorch.config
@@ -48,7 +49,7 @@ from spyre_inference.models import register_models
 from spyre_inference.platform import _raise_dynamo_recompile_limits
 from spyre_inference.threading_config import apply_in_process_threading
 from spyre_inference.v1.worker import compile_guard
-from spyre_inference.v1.worker.kv_cache_setup import extra_page_tensor_bytes
+from spyre_inference.v1.worker.kv_cache_setup import extra_page_tensor_bytes, mamba_state_slot
 from spyre_inference.v1.worker.spyre import device_shims, kernels, triton_gate
 from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
 
@@ -124,7 +125,7 @@ def _kv_block_layout(
     placement = builder.get_kv_cache_config_from_groups(
         vllm_config=vllm_config, kv_cache_groups=groups, num_blocks=1
     )
-    tensors_by_slot: dict[tuple[int, bool], list[int]] = {}
+    tensors_by_slot: dict[tuple[Any, ...], list[int]] = {}
     for tensor in placement.kv_cache_tensors:
         for index, name in enumerate(tensor.layers):
             spec = spec_by_layer[name]
@@ -138,7 +139,8 @@ def _kv_block_layout(
             else:
                 # An attention page holds K and V, which allocate_pages allocates apart.
                 slot_tensors = [tensor.block_stride // 2] * 2
-            tensors_by_slot.setdefault((offset, isinstance(spec, MambaSpec)), slot_tensors)
+            slot = mamba_state_slot(offset, spec) if isinstance(spec, MambaSpec) else (offset,)
+            tensors_by_slot.setdefault(slot, slot_tensors)
     tensors = [size for slot in tensors_by_slot.values() for size in slot]
     tensors += extra_page_tensor_bytes(
         vllm_config.compilation_config.static_forward_context, spec_by_layer
