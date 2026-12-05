@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 
 from spyre_inference import moe  # noqa: F401
 from spyre_inference.quantization.fp8 import register_spyre_fp8_config
+from spyre_inference.v1.attention import mla  # noqa: F401
 
 from . import (
     conv,  # noqa: F401
