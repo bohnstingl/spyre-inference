@@ -37,8 +37,9 @@ needed.
 M-RoPE (``MRotaryEmbedding``) gathers the same cache once per position axis and keeps,
 per frequency, the axis its sections assign, so it reuses either form unchanged.
 
-Only neox-style rotary is supported; interleaved (GPT-J style) configs raise
-``NotImplementedError``.
+Interleaved (GPT-J style, ``is_neox_style=False``) RoPE takes the split-free form with a
+pair-swap matrix, over whole heads only: its strided ``x[..., 0::2]`` pairing does not
+lower. An interleaved partial rotary raises ``NotImplementedError``.
 """
 
 import torch
@@ -102,6 +103,15 @@ def _rotate_half_matrix(
     return r
 
 
+def _rotate_interleaved_matrix(head_size: int, dtype: torch.dtype) -> torch.Tensor:
+    """``x @ R`` maps each pair ``(x[2i], x[2i+1])`` to ``(-x[2i+1], x[2i])``."""
+    even = torch.arange(0, head_size, 2)
+    r = torch.zeros(head_size, head_size, dtype=dtype)
+    r[even + 1, even] = -1.0
+    r[even, even + 1] = 1.0
+    return r
+
+
 def _rotate_neox_split_free(
     x: torch.Tensor,
     cos_sin: torch.Tensor,
@@ -132,15 +142,15 @@ class _SpyreRotaryMixin:
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # Only neox rotary has a Spyre kernel; gptj/interleaved rotary is rejected here
-        # rather than run on CPU.
-        if not self.is_neox_style:
+        self._partial = self.rotary_dim != self.head_size
+        # Interleaved partial rotary has no Spyre kernel; it is rejected here rather than
+        # run on CPU.
+        if not self.is_neox_style and self._partial:
             raise NotImplementedError(
-                "SpyreRoPE supports only neox-style rotary; got is_neox_style="
-                f"{self.is_neox_style}, rotary_dim={self.rotary_dim}, "
+                "SpyreRoPE supports interleaved rotary only over whole heads; got "
+                f"is_neox_style={self.is_neox_style}, rotary_dim={self.rotary_dim}, "
                 f"head_size={self.head_size}."
             )
-        self._partial = self.rotary_dim != self.head_size
         # A model may request its cache at a wider dtype than it runs in.
         # For example gpt-oss models ask for fp32.
         vllm_config = get_current_vllm_config_or_none()
@@ -151,11 +161,13 @@ class _SpyreRotaryMixin:
         self._rotation_cache: torch.Tensor | None = None
         self._device_rotation_cache: torch.Tensor | None = None
         # Set only for the split-free path: a partial rotary, or a sub-stick half head.
-        self._rotate_half = (
-            _rotate_half_matrix(self.head_size, self.cos_sin_cache.dtype, self.rotary_dim)
-            if self._partial or self._padded_inner % _STICK != 0
-            else None
-        )
+        dtype = self.cos_sin_cache.dtype
+        if not self.is_neox_style:
+            self._rotate_half = _rotate_interleaved_matrix(self.head_size, dtype)
+        elif self._partial or self._padded_inner % _STICK != 0:
+            self._rotate_half = _rotate_half_matrix(self.head_size, dtype, self.rotary_dim)
+        else:
+            self._rotate_half = None
 
     def _apply(self, fn, recurse=True):
         # Skip super()._apply: cos_sin_cache is intentionally CPU-pinned and this module
@@ -193,10 +205,16 @@ class _SpyreRotaryMixin:
         it can be stickified with the position axis outermost, and gathered on-device via
         ``index_select`` (single-row gather has a kernel since torch-spyre#3418). The
         split-free path stores ``[cos | cos | sin | sin]`` instead, ``[head_size]`` wide
-        each half: a partial rotary appends cos 1 and sin 0 past ``rotary_dim``."""
+        each half: a partial rotary appends cos 1 and sin 0 past ``rotary_dim``, and an
+        interleaved one repeats each frequency per pair."""
         if self._device_rotation_cache is None:
             rot = self._get_rotation_cache()
-            if self._rotate_half is not None:
+            if self._rotate_half is not None and not self.is_neox_style:
+                cos, sin = rot[:, 0, 0], rot[:, 1, 0]
+                self._device_rotation_cache = torch.cat(
+                    [cos.repeat_interleave(2, -1), sin.repeat_interleave(2, -1)], dim=-1
+                )
+            elif self._rotate_half is not None:
                 cos, sin = rot[:, 0, 0], rot[:, 1, 0]
                 rest = self.head_size - self.rotary_dim
                 ones, zeros = torch.ones_like(cos[:, :1]), torch.zeros_like(sin[:, :1])
@@ -288,6 +306,11 @@ class SpyreMRotaryEmbedding(_SpyreRotaryMixin, MRotaryEmbedding):
     """
 
     _axis_masks: torch.Tensor | None = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not self.is_neox_style and self.mrope_section:
+            raise NotImplementedError("Spyre M-RoPE's axis masks follow the neox layout.")
 
     def _apply(self, fn, recurse=True):
         super()._apply(fn, recurse)
