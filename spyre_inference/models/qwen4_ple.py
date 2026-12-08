@@ -40,7 +40,6 @@ from transformers import Qwen4ExpTextConfig
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
-from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.qwen4_exp.nvidia.ngram_embedding import Qwen4ExpNGramEmbedding
 from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpPLEGroupedNorm, Qwen4ExpPLELayer
@@ -54,7 +53,12 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from spyre_inference.custom_ops.qwen_gdn_linear_attn import decode_buckets
+from spyre_inference.custom_ops.mamba_utils import (
+    SpyreMambaBase,
+    cached_upload,
+    decode_buckets,
+    output_staging,
+)
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.worker import compile_guard
 
@@ -249,7 +253,7 @@ class SpyreQwen4NGramEmbedding(Qwen4ExpNGramEmbedding):
         return loaded
 
 
-class SpyreQwen4PLELayer(Qwen4ExpPLELayer):
+class SpyreQwen4PLELayer(SpyreMambaBase, Qwen4ExpPLELayer):
     """Upstream's ``Qwen4ExpPLELayer`` (same weights, state and cache spec) on Spyre."""
 
     def __init__(
@@ -313,18 +317,10 @@ class SpyreQwen4PLELayer(Qwen4ExpPLELayer):
         self.decode_buckets = decode_buckets(vllm_config.scheduler_config.max_num_seqs)
         self._spyre_consts: dict[str, torch.Tensor] | None = None
         self._spyre_pad: torch.Tensor | None = None
-        self._spyre_out: torch.Tensor | None = None
         static_ctx = get_current_vllm_config().compilation_config.static_forward_context
         if prefix in static_ctx:
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_ctx[prefix] = self
-
-    def bind_kv_cache(self, kv_cache: Any) -> None:
-        # Spyre allocates each state as its own tensor (kv_cache_setup).
-        if isinstance(kv_cache, tuple):
-            self.kv_cache = tuple(kv_cache)
-            return
-        MambaBase.bind_kv_cache(self, kv_cache)
 
     def forward(self, hidden_states: torch.Tensor, embeddings: torch.Tensor) -> torch.Tensor:
         """``hidden_states`` [T, hc * H] plus the PLE update; ``embeddings`` [T, ple_dim]."""
@@ -391,18 +387,6 @@ class SpyreQwen4PLELayer(Qwen4ExpPLELayer):
             )
         return self._spyre_pad
 
-    def _out_staging(self, x: torch.Tensor) -> torch.Tensor:
-        """``[T + 1, C]``: the kernels write their rows here in-graph, padded rows to the
-        last one; copied whole into the op's output once per step."""
-        rows = x.shape[0] + 1
-        if self._spyre_out is None or self._spyre_out.shape[0] != rows:
-            self._spyre_out = torch.zeros(rows, x.shape[1], dtype=x.dtype, device=x.device)
-        return self._spyre_out
-
-    def _flush_output(self, output: torch.Tensor) -> None:
-        if self._spyre_out is not None and self._spyre_out.shape[0] == output.shape[0] + 1:
-            output.copy_(self._spyre_out[: output.shape[0]])
-
     def _decode(self, x: torch.Tensor, slots: list[int], init: torch.Tensor, out) -> None:
         """The first ``len(slots)`` rows of ``x`` are one decode token each."""
         bs = len(slots)
@@ -411,42 +395,34 @@ class SpyreQwen4PLELayer(Qwen4ExpPLELayer):
         total = x.shape[0]
         # Padded rows read the first pad row, write the scratch output row and update
         # the null block, which no request reads.
-        row_ids = torch.cat([torch.arange(bs), torch.full((padded - bs,), total)])
-        host_slots = torch.full((padded,), NULL_BLOCK_ID, dtype=torch.int64)
-        host_slots[:bs] = torch.tensor(slots, dtype=torch.int64)
-        host_init = torch.zeros(padded, dtype=dtype)
-        host_init[:bs] = init.to(dtype)
         _decode_compiled(
             x,
             self._pad_rows(x.shape[1], device, dtype),
-            convert(row_ids, device=device),
-            self._out_staging(x),
+            cached_upload((*range(bs), *[total] * (padded - bs)), torch.int64, device),
+            output_staging(total, x.shape[1], dtype, device),
             self.kv_cache[0],
-            convert(host_slots, device=device),
-            convert(host_init, device=device),
+            cached_upload((*slots, *[NULL_BLOCK_ID] * (padded - bs)), torch.int64, device),
+            cached_upload((*map(float, init.tolist()), *[0.0] * (padded - bs)), dtype, device),
             self._consts(device, dtype)["window"],
         )
 
     def _prefill(self, x: torch.Tensor, start: int, end: int, slot: int, has_init: bool, out):
         device, dtype = x.device, x.dtype
         total, chunk = x.shape[0], self.chunk_size
-        slot_dev = convert(torch.tensor([slot], dtype=torch.int64), device=device)
         for offset in range(start, end, chunk):
             n = min(chunk, end - offset)
-            real = torch.arange(offset, offset + n)
-            row_ids = torch.cat([real, total + torch.arange(n, chunk)])
-            out_ids = torch.cat([real, torch.full((chunk - n,), total)])
+            real = range(offset, offset + n)
             init = 1.0 if has_init or offset > start else 0.0
             _prefill_compiled(
                 x,
                 self._pad_rows(x.shape[1], device, dtype),
-                convert(row_ids, device=device),
-                convert(out_ids, device=device),
-                self._out_staging(x),
+                cached_upload((*real, *range(total + n, total + chunk)), torch.int64, device),
+                cached_upload((*real, *[total] * (chunk - n)), torch.int64, device),
+                output_staging(total, x.shape[1], dtype, device),
                 self.kv_cache[0],
-                slot_dev,
-                convert(torch.tensor([init], dtype=dtype), device=device),
-                convert(torch.arange(n, n + self.conv_state_len), device=device),
+                cached_upload((slot,), torch.int64, device),
+                cached_upload((init,), dtype, device),
+                cached_upload(tuple(range(n, n + self.conv_state_len)), torch.int64, device),
                 self._consts(device, dtype)["taps"],
                 self.short_conv_dilation,
             )

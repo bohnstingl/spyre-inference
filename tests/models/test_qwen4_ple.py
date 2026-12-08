@@ -59,14 +59,13 @@ class _Layer:
     conv_state_len, short_conv_dilation = STATE, DILATION
 
     def __init__(self, weight, device, conv_cache, max_num_seqs=4):
-        from spyre_inference.custom_ops.qwen_gdn_linear_attn import decode_buckets
+        from spyre_inference.custom_ops.mamba_utils import decode_buckets
         from spyre_inference.models import qwen4_ple as m
 
         cls = m.SpyreQwen4PLELayer
         for name in (
             "_consts",
             "_pad_rows",
-            "_out_staging",
             "_flush_output",
             "_decode",
             "_prefill",
@@ -74,7 +73,7 @@ class _Layer:
             setattr(self, name, getattr(cls, name).__get__(self))
         self.chunk_size = m.PREFILL_CHUNK
         self.decode_buckets = decode_buckets(max_num_seqs)
-        self._spyre_consts = self._spyre_pad = self._spyre_out = None
+        self._spyre_consts = self._spyre_pad = None
         self.conv1d = torch.nn.Module()
         self.conv1d.weight = torch.nn.Parameter(weight)
         self.kv_cache = (_serving_state(conv_cache) if device == "spyre" else conv_cache.clone(),)
