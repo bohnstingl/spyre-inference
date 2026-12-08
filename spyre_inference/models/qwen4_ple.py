@@ -398,11 +398,13 @@ class SpyreQwen4PLELayer(SpyreMambaBase, Qwen4ExpPLELayer):
         _decode_compiled(
             x,
             self._pad_rows(x.shape[1], device, dtype),
-            cached_upload((*range(bs), *[total] * (padded - bs)), torch.int64, device),
+            cached_upload("rows", (*range(bs), *[total] * (padded - bs)), torch.int64, device),
             output_staging(total, x.shape[1], dtype, device),
             self.kv_cache[0],
-            cached_upload((*slots, *[NULL_BLOCK_ID] * (padded - bs)), torch.int64, device),
-            cached_upload((*map(float, init.tolist()), *[0.0] * (padded - bs)), dtype, device),
+            cached_upload("slots", (*slots, *[NULL_BLOCK_ID] * (padded - bs)), torch.int64, device),
+            cached_upload(
+                "init", (*map(float, init.tolist()), *[0.0] * (padded - bs)), dtype, device
+            ),
             self._consts(device, dtype)["window"],
         )
 
@@ -416,13 +418,17 @@ class SpyreQwen4PLELayer(SpyreMambaBase, Qwen4ExpPLELayer):
             _prefill_compiled(
                 x,
                 self._pad_rows(x.shape[1], device, dtype),
-                cached_upload((*real, *range(total + n, total + chunk)), torch.int64, device),
-                cached_upload((*real, *[total] * (chunk - n)), torch.int64, device),
+                cached_upload(
+                    "rows", (*real, *range(total + n, total + chunk)), torch.int64, device
+                ),
+                cached_upload("out_rows", (*real, *[total] * (chunk - n)), torch.int64, device),
                 output_staging(total, x.shape[1], dtype, device),
                 self.kv_cache[0],
-                cached_upload((slot,), torch.int64, device),
-                cached_upload((init,), dtype, device),
-                cached_upload(tuple(range(n, n + self.conv_state_len)), torch.int64, device),
+                cached_upload("slots", (slot,), torch.int64, device),
+                cached_upload("init", (init,), dtype, device),
+                cached_upload(
+                    "conv_rows", tuple(range(n, n + self.conv_state_len)), torch.int64, device
+                ),
                 self._consts(device, dtype)["taps"],
                 self.short_conv_dilation,
             )
