@@ -169,9 +169,14 @@ Adaptations worth knowing:
   `MoERunner` all-reduces the per-rank partial sums. Each model's own adaptation module
   supplies its recipe and any model-owned scaling (`configure_gemma4_moe_layers` in
   `models/gemma4.py`). `Gemma4DecoderLayer.forward` is untouched. `SpyreMoERunner`, an OOT
-  `MoERunner`, takes vLLM's direct `_moe_forward` entry — as upstream does on CPU and TPU —
-  instead of the opaque `torch.ops.vllm.moe_forward` custom op, so a compiled block traces
-  the expert forms into its own graph; an eager run dispatches them to compiled regions.
+  `MoERunner`, takes vLLM's direct `_moe_forward` / `_moe_forward_shared` entry at every batch
+  size — as upstream does on CPU and TPU — instead of the opaque `torch.ops.vllm.moe_forward`
+  custom op, so a compiled block traces the router, any shared experts and the expert forms
+  into its own graph rather than breaking there and running the router and shared experts op
+  by op. Traced, the forms are picked by the same token-count rule as above and run inline:
+  the gathered form up to the bound, in the layer's routing dtype as its region does, the
+  all-expert form above it in the logits' dtype. An eager run dispatches them to compiled
+  regions.
 
 - **Gemma-4 per-layer embeddings** (`models/gemma4.py`, E2B / E4B) retype the self-decoder
   to `SpyreGemma4SelfDecoderLayers`. Its upstream PLE lookup, including the in-vocab mask,
@@ -492,7 +497,8 @@ the layer group's per-card KV heads times head size is too wide for two (`shared
 then 32; each layer group's builder has its own. The per-bucket kernels give every sequence
 `32 / bucket` block slots. The shared-slot kernels let the host share them out by length at
 every step instead: it picks the fewest chunks `C` that fit the batch and gives each sequence
-`ceil(blocks / C)` consecutive block slots. At chunk `c`, a sequence's block slot `k` reads
+at least `ceil(blocks / C)` consecutive block slots; the slots left over are dealt evenly to the
+sequences that take all `C` chunks, at most one per block. At chunk `c`, a sequence's block slot `k` reads
 its block `c * slots + k`. After the last chunk, an `[E, S]` one-hot sums each sequence's
 block slots into its output row, as the per-bucket kernel sums a sequence's block slots.
 Output rows past the batch copy row 0, so they stay finite.
