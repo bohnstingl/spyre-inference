@@ -81,7 +81,13 @@ logger = init_logger(__name__)
 
 # Softmax over all experts, top-k, renormalized (norm_topk_prob) is a softmax over the
 # top-k logits, which topk_softmax computes without the 256-way softmax.
-QWEN4_MOE_RECIPE = SpyreMoERecipe(activation="silu", routing="topk_softmax")
+QWEN4_MOE_RECIPE = SpyreMoERecipe(
+    activation="silu",
+    routing="topk_softmax",
+    # Four experts per trip of the all-expert loop for 128-512-token batches, as gemma-4.
+    expert_group=4,
+    expert_group_tokens=(128, 512),
+)
 
 
 class SpyreGatedResidual(nn.Module):
