@@ -280,6 +280,10 @@ def _warm_mamba(runner: "SpyreModelRunnerV2", body_buckets: list[int]) -> None:
     t0 = time.time()
     for mixer in mixers:
         mixer.warm_kernels(body_buckets)
+    # Prefix caching moves states between block columns (model_states/mamba_align.py).
+    warm_state_copies = getattr(runner.model_state, "warm_state_copies", None)
+    if warm_state_copies is not None:
+        warm_state_copies()
     logger.info(
         "Mamba kernels warmed for %d layers (body buckets %s, decode buckets %s, "
         "prefill chunk %d) in %.3fs.",
