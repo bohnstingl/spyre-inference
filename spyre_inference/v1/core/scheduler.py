@@ -41,6 +41,7 @@ class TorchSpyreScheduler(Scheduler):
         # Upstream builds the connector before it has a scheduler to hand it.
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):
             self.ec_connector.bind_scheduler(self)
+        self._aligned_chunk_starved = False
 
     def reset_encoder_cache(self) -> None:
         super().reset_encoder_cache()
@@ -49,7 +50,40 @@ class TorchSpyreScheduler(Scheduler):
         if isinstance(self.ec_connector, SpyreVisionSliceConnector):
             self.ec_connector.reset()
 
+    def _mamba_block_aligned_split(self, request, num_new_tokens: int, *args, **kwargs) -> int:
+        num_tokens = super()._mamba_block_aligned_split(request, num_new_tokens, *args, **kwargs)
+        if num_tokens == 0 and num_new_tokens > 0:
+            self._aligned_chunk_starved = True
+        return num_tokens
+
     def schedule(self, *args, **kwargs) -> SchedulerOutput:
+        # Under Mamba prefix caching a chunk that stops short of the prompt's end must end on
+        # a block boundary. Spyre's step budget (at most 512 tokens) is no larger than a
+        # hybrid's block, so beside any decode such a chunk is cut to nothing, and the
+        # waiting queue stops at it. After a step where that happened, the decodes sit one
+        # step out and the chunk gets the whole budget; they run again the step after.
+        starved, self._aligned_chunk_starved = self._aligned_chunk_starved, False
+        held = {id(r) for r in self.running if not r.is_prefill_chunk} if starved else set()
+        if not held:
+            return self._schedule_capped(*args, **kwargs)
+        running = self.running
+        self.running = [r for r in running if id(r) not in held]
+        max_num_active_reqs = self.max_num_active_reqs
+        self.max_num_active_reqs -= len(held)
+        try:
+            return self._schedule_capped(*args, **kwargs)
+        finally:
+            self.max_num_active_reqs = max_num_active_reqs
+            # Starving again here must not hold the decodes a second step in a row.
+            self._aligned_chunk_starved = False
+            # Back in their places; admissions after them, preemptions dropped.
+            kept = held | {id(r) for r in self.running}
+            before = {id(r) for r in running}
+            self.running = [r for r in running if id(r) in kept] + [
+                r for r in self.running if id(r) not in before
+            ]
+
+    def _schedule_capped(self, *args, **kwargs) -> SchedulerOutput:
         if self.max_num_partial_prefills <= 0:
             return super().schedule(*args, **kwargs)
 
