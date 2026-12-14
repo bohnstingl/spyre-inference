@@ -39,10 +39,13 @@ from vllm.config import (
 )
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
 from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -184,6 +187,103 @@ def test_streaming_slots_counted_as_occupancy(monkeypatch, num_streaming):
     scheduler.schedule()
     # One decode in `running`, the streaming slots, and one free prefill slot.
     assert seen == [2 + num_streaming]
+
+
+# --- Mamba prefix caching (`align` cache mode) ---
+
+HYBRID_BLOCK = 512
+
+
+def _hybrid_scheduler(**cache_kwargs) -> TorchSpyreScheduler:
+    """An attention group and a Mamba group at one block per step, as Spyre serves Qwen
+    hybrids: 512-token blocks, 512-token step budget."""
+    cache_config = CacheConfig(enable_prefix_caching=True, mamba_cache_mode="align", **cache_kwargs)
+    cache_config.num_gpu_blocks = NUM_BLOCKS
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model="Qwen/Qwen3-0.6B", max_model_len=4096, dtype=torch.float16),
+        cache_config=cache_config,
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=8,
+            max_num_batched_tokens=HYBRID_BLOCK,
+            max_model_len=4096,
+            enable_chunked_prefill=True,
+            is_encoder_decoder=False,
+            async_scheduling=False,
+        ),
+    )
+    # The engine core sets the block size of its KV cache groups, builds the scheduler, and
+    # runs the platform hook again (its post-handshake __post_init__).
+    vllm_config.cache_config.block_size = HYBRID_BLOCK
+    groups = [
+        KVCacheGroupSpec(
+            ["attn.0"],
+            FullAttentionSpec(
+                block_size=HYBRID_BLOCK, num_kv_heads=1, head_size=64, dtype=torch.float16
+            ),
+        ),
+        KVCacheGroupSpec(
+            ["gdn.0"],
+            MambaSpec(
+                block_size=HYBRID_BLOCK,
+                shapes=((1,),),
+                dtypes=(torch.float32,),
+                mamba_cache_mode="align",
+            ),
+        ),
+    ]
+    scheduler = TorchSpyreScheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=KVCacheConfig(
+            num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=groups
+        ),
+        structured_output_manager=StructuredOutputManager(vllm_config),
+        block_size=HYBRID_BLOCK,
+    )
+    vllm_config.__post_init__()
+    init_none_hash(sha256)
+    return scheduler
+
+
+def _add(scheduler: TorchSpyreScheduler, rid: str, prompt: list[int], max_tokens: int) -> None:
+    hasher = get_request_block_hasher(HYBRID_BLOCK, sha256)
+    scheduler.add_request(
+        Request(rid, prompt, SamplingParams(max_tokens=max_tokens), None, block_hasher=hasher)
+    )
+
+
+def _finish_step(scheduler: TorchSpyreScheduler, out: SchedulerOutput) -> None:
+    """Stand in for the model: a token for every request whose prompt is done."""
+    ids = list(out.num_scheduled_tokens)
+    sampled = [
+        [7] if scheduler.requests[r].num_computed_tokens >= scheduler.requests[r].num_tokens else []
+        for r in ids
+    ]
+    scheduler.update_from_output(out, ModelRunnerOutput(req_ids=ids, sampled_token_ids=sampled))
+
+
+def test_a_block_aligned_chunk_is_not_starved_by_running_decodes():
+    """Under Mamba prefix caching a chunk short of the prompt's end must end on a block
+    boundary; with one block per step, upstream never schedules it beside a decode. The
+    decodes yield every other step instead, and the prompt's tail runs beside them."""
+    scheduler = _hybrid_scheduler()
+    _add(scheduler, "decode", list(range(1, 101)), 20)
+    steps = []
+    for step in range(7):
+        if step == 1:
+            _add(scheduler, "prompt", list(range(1000, 2200)), 2)
+        out = scheduler.schedule()
+        steps.append(dict(out.num_scheduled_tokens))
+        _finish_step(scheduler, out)
+
+    block = HYBRID_BLOCK
+    assert steps[1:] == [
+        {"decode": 1},
+        {"prompt": block},
+        {"decode": 1},
+        {"prompt": block},
+        {"decode": 1, "prompt": 1200 - 2 * block},
+        {"decode": 1, "prompt": 1},
+    ]
 
 
 # --- Sliced vision passes ---
