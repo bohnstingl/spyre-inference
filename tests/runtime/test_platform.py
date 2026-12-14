@@ -59,6 +59,21 @@ def test_block_size(requested, expected):
     assert vllm_config.cache_config.block_size == expected
 
 
+def test_the_engine_cores_second_hook_run_keeps_its_block_size():
+    """EngineCoreProc sets the block size of its KV cache groups (512 for a hybrid page)
+    and then re-runs the platform hook; the scheduler's Mamba chunk split reads the result."""
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model="Qwen/Qwen3-0.6B", max_model_len=1, dtype=torch.float16),
+        compilation_config=CompilationConfig(custom_ops=["all"]),
+    )
+    assert vllm_config.cache_config.block_size == 128
+    vllm_config.cache_config.block_size = 512
+
+    vllm_config.__post_init__()
+
+    assert vllm_config.cache_config.block_size == 512
+
+
 def test_torch_accelerator_ops_are_noop():
     """Regression for #327: EngineCore shutdown must not crash on accelerator ops."""
     from spyre_inference.platform import _disable_torch_accelerator
