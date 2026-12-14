@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from vllm.config import (
@@ -41,7 +42,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, 
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import get_group_id, get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec
@@ -284,6 +285,108 @@ def test_a_block_aligned_chunk_is_not_starved_by_running_decodes():
         {"decode": 1, "prompt": 1200 - 2 * block},
         {"decode": 1, "prompt": 1},
     ]
+
+
+def test_cached_mamba_states_are_the_states_at_their_block_boundaries(monkeypatch):
+    """Scheduler, KV cache manager and SpyreMambaAlignMixin together, the model replaced by a
+    state that counts tokens: each step reads its slot (the one the metadata builders pick)
+    and leaves the request's token count there. Prompts that share a prefix prefill beside
+    running decodes, then one repeats alone. A state a later hit would start from must be
+    the state at its block's boundary, and every chunk must find the state it continues."""
+    from spyre_inference.v1.worker.spyre.model_states import mamba_align
+
+    monkeypatch.setattr(mamba_align, "_copy_compiled", mamba_align._copy_slots)
+    scheduler = _hybrid_scheduler()
+    assert scheduler.cache_config.block_size == HYBRID_BLOCK
+    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[1]
+    tokens = torch.zeros(NUM_BLOCKS, 1)
+    max_reqs = 16
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[None, SimpleNamespace(layer_names=["gdn.0"])]
+    )
+
+    class _State(mamba_align.SpyreMambaAlignMixin):
+        _align_mode = True
+        max_num_reqs = max_reqs
+        vllm_config = SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                static_forward_context={"gdn.0": SimpleNamespace(kv_cache=(tokens,))}
+            )
+        )
+        _mamba_state_idx_gpu = torch.zeros(max_reqs, dtype=torch.int32)
+
+        def _get_mamba_group_info(self, kv_cache_config):
+            return [1], SimpleNamespace(block_size=HYBRID_BLOCK)
+
+    state = _State()
+    state.initialize_kv_cache(kv_cache_config, None)  # ty: ignore[invalid-argument-type]
+
+    prefix = list(range(10_000, 10_000 + 2 * HYBRID_BLOCK))
+    for i in range(3):
+        _add(scheduler, f"decode{i}", list(range(100 * i, 100 * i + 50)), 60)
+    slot_of: dict[str, int] = {}
+    hits: dict[str, int] = {}
+
+    def run_until_idle(arrivals: dict[int, list[tuple[str, list[int]]]]) -> None:
+        for step in range(400):
+            for rid, prompt in arrivals.get(step, []):
+                _add(scheduler, rid, prompt, 4)
+            out = scheduler.schedule()
+            if not out.num_scheduled_tokens:
+                assert not scheduler.running and not scheduler.waiting
+                return
+            ids = list(out.num_scheduled_tokens)
+            before = {
+                r: scheduler.requests[r].num_computed_tokens - out.num_scheduled_tokens[r]
+                for r in ids
+            }
+            for r in ids:
+                if r not in slot_of:
+                    slot_of[r] = len(slot_of)
+                    hits[r] = before[r]
+                    # As MambaHybridModelState.add_request seeds it, hit or not.
+                    state._mamba_state_idx_gpu[slot_of[r]] = (before[r] - 1) // HYBRID_BLOCK
+            table = torch.zeros(len(ids), max(len(manager.req_to_blocks[r]) for r in ids))
+            for row, r in enumerate(ids):
+                block_ids = [b.block_id for b in manager.req_to_blocks[r]]
+                table[row, : len(block_ids)] = torch.tensor(block_ids)
+            table = table.to(torch.int32)
+            computed = torch.zeros(max_reqs, dtype=torch.int32)
+            for r in ids:
+                computed[slot_of[r]] = before[r]
+            batch = SimpleNamespace(
+                num_reqs=len(ids),
+                idx_mapping_np=np.array([slot_of[r] for r in ids]),
+                query_start_loc_np=np.cumsum([0] + [out.num_scheduled_tokens[r] for r in ids]),
+            )
+            state.preprocess_state(batch, (None, table), kv_cache_config, computed)  # ty: ignore[invalid-argument-type]
+            for row, r in enumerate(ids):
+                seq_len = scheduler.requests[r].num_computed_tokens
+                slot = int(table[row, (seq_len - 1) // HYBRID_BLOCK])
+                if before[r] > 0:
+                    assert tokens[slot].item() == before[r], (r, step)
+                tokens[slot] = seq_len
+            _finish_step(scheduler, out)
+        raise AssertionError("requests still running after 400 steps")
+
+    prompts = [
+        (f"prompt{i}", prefix + list(range(20_000 * (i + 1), 20_000 * (i + 1) + tail)))
+        for i, tail in enumerate((300, 700, 450, 900))
+    ]
+    run_until_idle({2: prompts})
+    run_until_idle({0: [("repeat", prompts[0][1])]})
+
+    assert not scheduler.running and not scheduler.waiting
+    # The repeat starts from the state cached at the shared prefix's end.
+    assert hits["repeat"] == 2 * HYBRID_BLOCK
+    cached = [
+        b
+        for b in scheduler.kv_cache_manager.block_pool.blocks
+        if b.block_hash is not None and get_group_id(b.block_hash) == 1
+    ]
+    assert cached
+    for b in cached:
+        assert tokens[b.block_id].item() == b.block_hash_num_tokens, b.block_id
 
 
 # --- Sliced vision passes ---

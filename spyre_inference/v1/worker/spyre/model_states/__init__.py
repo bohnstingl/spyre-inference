@@ -29,12 +29,14 @@ from vllm.v1.worker.gpu.model_states import resolve_model_state_cls
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.encoder_only import EncoderOnlyModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from spyre_inference.v1.worker.spyre.model_states.base import SpyreModelStateMixin
 from spyre_inference.v1.worker.spyre.model_states.default import SpyreDefaultModelState
 from spyre_inference.v1.worker.spyre.model_states.encoder_only import (
     SpyreEncoderOnlyModelState,
 )
+from spyre_inference.v1.worker.spyre.model_states.mamba_align import SpyreMambaAlignMixin
 
 _SPYRE_STATES: dict[type[ModelState], type[ModelState]] = {
     DefaultModelState: SpyreDefaultModelState,
@@ -46,7 +48,10 @@ _SPYRE_STATES: dict[type[ModelState], type[ModelState]] = {
 def spyre_model_state_cls(upstream_cls: type[ModelState]) -> type[ModelState]:
     spyre_cls = _SPYRE_STATES.get(upstream_cls)
     if spyre_cls is None:
-        spyre_cls = type(f"Spyre{upstream_cls.__name__}", (SpyreModelStateMixin, upstream_cls), {})
+        mixins: tuple[type, ...] = (SpyreModelStateMixin,)
+        if issubclass(upstream_cls, MambaHybridModelState):
+            mixins += (SpyreMambaAlignMixin,)
+        spyre_cls = type(f"Spyre{upstream_cls.__name__}", (*mixins, upstream_cls), {})
     return spyre_cls
 
 
