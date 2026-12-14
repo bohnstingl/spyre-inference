@@ -813,7 +813,12 @@ class TorchSpyrePlatform(CpuPlatform):
         cache_config = vllm_config.cache_config
 
         if not cache_config.user_specified_block_size:
-            if cache_config.block_size != cls._DEFAULT_BLOCK_SIZE:
+            # Keep a power-of-two multiple of the default: the engine core runs this hook
+            # again (its post-handshake __post_init__) after setting the KV cache groups'
+            # block size, which a Mamba hybrid raises to fit its state page and which the
+            # scheduler's Mamba prefix-cache chunk split reads.
+            block_size = cache_config.block_size
+            if block_size % cls._DEFAULT_BLOCK_SIZE or block_size & (block_size - 1):
                 logger.info(
                     "Setting kv cache block size to %d for the Spyre paged attention backend.",
                     cls._DEFAULT_BLOCK_SIZE,
@@ -1202,23 +1207,10 @@ class TorchSpyrePlatform(CpuPlatform):
 
         Upstream's model hooks run before any platform hook and pick the ``align`` cache
         mode under prefix caching and, for NemotronH and the Qwen GDN models, an fp32
-        SSM state.
+        SSM state. The ``align`` mode's state moves between block columns run in
+        ``SpyreMambaAlignMixin``.
         """
-        from vllm.model_executor.models.config import MambaModelConfig
-
         cache_config = vllm_config.cache_config
-        if cache_config.enable_prefix_caching:
-            # Prefix caching needs the `align` mode's per-block state checkpoints,
-            # which the Spyre layers do not write.
-            # TODO: Enable prefix caching
-            logger.info(
-                "Disabling prefix caching: Mamba state caching is not yet supported on Spyre."
-            )
-            cache_config.enable_prefix_caching = False
-
-            # Let upstream derive the `none` mode's one Mamba block per request again.
-            cache_config.mamba_block_size = None
-            MambaModelConfig.verify_and_update_config(vllm_config)
         # fp32 tensors next to the fp16 state update do not lower on Spyre (mixed
         # element arrangements); an fp16 state stays accurate over long decodes.
         for field in ("mamba_cache_dtype", "mamba_ssm_cache_dtype"):

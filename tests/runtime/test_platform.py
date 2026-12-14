@@ -59,6 +59,21 @@ def test_block_size(requested, expected):
     assert vllm_config.cache_config.block_size == expected
 
 
+def test_the_engine_cores_second_hook_run_keeps_its_block_size():
+    """EngineCoreProc sets the block size of its KV cache groups (512 for a hybrid page)
+    and then re-runs the platform hook; the scheduler's Mamba chunk split reads the result."""
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model="Qwen/Qwen3-0.6B", max_model_len=1, dtype=torch.float16),
+        compilation_config=CompilationConfig(custom_ops=["all"]),
+    )
+    assert vllm_config.cache_config.block_size == 128
+    vllm_config.cache_config.block_size = 512
+
+    vllm_config.__post_init__()
+
+    assert vllm_config.cache_config.block_size == 512
+
+
 def test_torch_accelerator_ops_are_noop():
     """Regression for #327: EngineCore shutdown must not crash on accelerator ops."""
     from spyre_inference.platform import _disable_torch_accelerator
@@ -230,8 +245,9 @@ def _mamba_hybrid_config(max_model_len, **cache_kwargs):
     )
 
 
-def test_mamba_hybrid_drops_prefix_caching_for_fp16_state():
-    """The Spyre mixer writes no `align` checkpoints and runs an fp16 state only."""
+def test_mamba_hybrid_keeps_prefix_caching_with_an_fp16_state():
+    """Prefix caching stays on in upstream's `align` mode; the Spyre layers run an fp16
+    state only."""
     from spyre_inference.platform import TorchSpyrePlatform
 
     # Upstream's model hooks pick `align` and an fp32 state for this config; VllmConfig
@@ -240,9 +256,8 @@ def test_mamba_hybrid_drops_prefix_caching_for_fp16_state():
     TorchSpyrePlatform.check_and_update_config(vllm_config)
 
     cache_config = vllm_config.cache_config
-    assert not cache_config.enable_prefix_caching
-    assert cache_config.mamba_cache_mode == "none"
-    assert cache_config.mamba_block_size == 1024
+    assert cache_config.enable_prefix_caching
+    assert cache_config.mamba_cache_mode == "align"
     assert cache_config.mamba_ssm_cache_dtype == "float16"
     assert cache_config.mamba_cache_dtype == "float16"
     assert vllm_config.scheduler_config.disable_hybrid_kv_cache_manager is False
@@ -260,23 +275,29 @@ def test_mamba_hybrid_rejects_disabling_the_hybrid_kv_cache_manager():
 
 
 @pytest.mark.parametrize(
-    ("max_model_len", "mamba_block_size"),
+    ("prefix_caching", "max_model_len", "mamba_block_size"),
     [
         # Below the rounded block: raised to it, or the engine would take it as the
         # block size the attention builder checks against.
-        (512, 1024),
+        (False, 512, 1024),
         # Above: kept at max_model_len, so a request still holds one Mamba block.
-        (8192, 8192),
+        (False, 8192, 8192),
+        # `align` keeps a state per attention block.
+        (True, 8192, 1024),
     ],
 )
-def test_mamba_hybrid_block_size_is_a_power_of_two(monkeypatch, max_model_len, mamba_block_size):
+def test_mamba_hybrid_block_size_is_a_power_of_two(
+    monkeypatch, prefix_caching, max_model_len, mamba_block_size
+):
     """Upstream aligns Nemotron-H-8B at 576 tokens; the Spyre attention buckets need 1024."""
     from vllm.platforms.interface import Platform
 
     from spyre_inference.platform import TorchSpyrePlatform
     from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionBackend
 
-    vllm_config = _mamba_hybrid_config(max_model_len, block_size=64)
+    vllm_config = _mamba_hybrid_config(
+        max_model_len, block_size=64, enable_prefix_caching=prefix_caching
+    )
     TorchSpyrePlatform.check_and_update_config(vllm_config)
     # The attention backend is only known once the model is built.
     monkeypatch.setattr(

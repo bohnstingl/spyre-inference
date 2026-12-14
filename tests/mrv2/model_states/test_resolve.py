@@ -30,6 +30,7 @@ from spyre_inference.v1.worker.spyre.model_states.default import SpyreDefaultMod
 from spyre_inference.v1.worker.spyre.model_states.encoder_only import (
     SpyreEncoderOnlyModelState,
 )
+from spyre_inference.v1.worker.spyre.model_states.mamba_align import SpyreMambaAlignMixin
 
 from .state_fakes import make_config
 
@@ -41,7 +42,7 @@ def test_dedicated_spyre_states():
 
 def test_other_states_get_the_mixin_over_them():
     cls = spyre_model_state_cls(MambaHybridModelState)
-    assert cls.__mro__[1:3] == (SpyreModelStateMixin, MambaHybridModelState)
+    assert cls.__mro__[1:4] == (SpyreModelStateMixin, SpyreMambaAlignMixin, MambaHybridModelState)
     assert spyre_model_state_cls(MambaHybridModelState) is cls
 
 
