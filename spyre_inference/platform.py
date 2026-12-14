@@ -813,7 +813,12 @@ class TorchSpyrePlatform(CpuPlatform):
         cache_config = vllm_config.cache_config
 
         if not cache_config.user_specified_block_size:
-            if cache_config.block_size != cls._DEFAULT_BLOCK_SIZE:
+            # Keep a power-of-two multiple of the default: the engine core runs this hook
+            # again (its post-handshake __post_init__) after setting the KV cache groups'
+            # block size, which a Mamba hybrid raises to fit its state page and which the
+            # scheduler's Mamba prefix-cache chunk split reads.
+            block_size = cache_config.block_size
+            if block_size % cls._DEFAULT_BLOCK_SIZE or block_size & (block_size - 1):
                 logger.info(
                     "Setting kv cache block size to %d for the Spyre paged attention backend.",
                     cls._DEFAULT_BLOCK_SIZE,
