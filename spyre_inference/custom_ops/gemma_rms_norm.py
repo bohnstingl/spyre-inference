@@ -16,7 +16,9 @@
 that opt in (``rms_norms_in_activation_dtype``); otherwise upstream's fp32 op.
 
 Gemma models (1/2/3) use GemmaRMSNorm for every normalization (input/post-attn/
-pre-post-feedforward layernorms and gemma-3's per-head q_norm/k_norm).
+pre-post-feedforward layernorms and gemma-3's per-head q_norm/k_norm). A norm that
+opted in but never went through the loader raises instead of normalizing without
+its weight.
 
 References:
     - Upstream GemmaRMSNorm: vllm/model_executor/layers/layernorm.py
@@ -48,7 +50,7 @@ class SpyreGemmaRMSNorm(CompileOutermost, GemmaRMSNorm):
         weight = convert(self.weight.detach(), device="cpu").float() + 1.0
         self.spyre_weight = convert(weight.to(self.weight.dtype), device=self.weight.device)
 
-    @maybe_compile(force=True)
+    @maybe_compile
     def forward_oot(
         self,
         x: torch.Tensor,
@@ -56,6 +58,15 @@ class SpyreGemmaRMSNorm(CompileOutermost, GemmaRMSNorm):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if not self.spyre_activation_dtype:
             return super().forward_native(x, residual)
+        if self.spyre_weight is None:
+            # Without the fold the norm would silently skip its weight multiply.
+            # vLLM runs the hook after every load and reload, so this is forward
+            # running before the loader, or a parent whose quant_method hides the
+            # norm from finalize_model_weights (it skips such modules' children).
+            raise RuntimeError(
+                f"{type(self).__name__} runs in the activation dtype, but "
+                "process_weights_after_loading never folded its 1 + w."
+            )
         return activation_dtype_rms_norm(x, residual, self.spyre_weight, self.variance_epsilon)
 
 

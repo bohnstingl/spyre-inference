@@ -101,9 +101,8 @@ def repair_head_dim_access(config: Any) -> None:
                 setattr(text_config, global_attr, values.pop())
 
 
-# The supported way to run a checkpoint that carries a vision tower as text-only: it skips
-# the tower's weights and warmup entirely. Applied by default to a checkpoint with no
-# tower; pass it as `hf_overrides` to opt a vision checkpoint in.
+# Loads the decoder alone, without the multimodal wrapper. Applied by default to a
+# checkpoint with no tower; the e2e tests pin it for vision checkpoints too.
 GEMMA4_TEXT_BACKBONE_OVERRIDE = {"architectures": ["Gemma4ForCausalLM"]}
 
 
@@ -297,7 +296,7 @@ class SpyreGemma4ForCausalLM(Gemma4ForCausalLM):
         cls, vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
     ) -> list[KVCacheGroupSpec]:
         speculative = vllm_config.speculative_config
-        if speculative is None or not speculative.use_dflash():
+        if speculative is None or speculative.method != "dflash":
             return get_kv_cache_groups(vllm_config, kv_cache_spec)
         # Full allocation shares a block table without merging target/draft windows.
         specs = {
